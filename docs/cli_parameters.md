@@ -6,12 +6,13 @@ This page is the canonical reference for MuPeXi2 CLI usage.
 
 - `--vcf-file` (`-v`): SNV/indel VCF. Can be plain `.vcf` or gzipped `.vcf.gz`.
 - `--fusion-file` (`-z`): fusion TSV (Arriba-like format) for junction/chimeric peptide workflow.
+- `--splicing` (`-S`): neosplicing junction TSV in the same Arriba-like column layout used by the fusion workflow.
 - `--expression-file` (`-e`): tab-separated expression table with ID and mean expression.
   - With `--expression-type transcript`, IDs are transcript-like (for example `ENST...`).
   - With `--expression-type gene`, IDs are gene-like (for example `ENSG...`).
 - `--config-file` (`-c`): ini with local paths to references/tools (VEP, NetMHCpan, references).
 
-At least one of `--vcf-file` or `--fusion-file` must be provided.
+At least one of `--vcf-file`, `--fusion-file`, or `--splicing` must be provided.
 
 ## Parameter reference
 
@@ -19,6 +20,7 @@ At least one of `--vcf-file` or `--fusion-file` must be provided.
 
 - `-v, --vcf-file <file>`: SNV/indel VCF input.
 - `-z, --fusion-file <file>`: fusion TSV input.
+- `-S, --splicing <file>`: neosplicing TSV input. Fusion and splicing junctions reuse the same caller and output schema.
 - `-a, --alleles <list>`: comma-separated HLA alleles.
   - Default: `HLA-A02:01`
 - `-l, --length <spec>`: peptide lengths (`9`, `9-11`, `9,10,11`).
@@ -32,10 +34,14 @@ At least one of `--vcf-file` or `--fusion-file` must be provided.
 
 - `-o, --output-file <name>`: output table name.
   - Default: `<prefix>.mupexi`
+- Junction output names:
+  - fusion only: `<prefix>_fus.mupexi`
+  - splicing only: `<prefix>_neospl.mupexi`
+  - fusion + splicing: `<prefix>_neojunctions.mupexi`
 - `-d, --out-dir <dir>`: output directory.
   - Default: current directory
 - `-p, --prefix <name>`: prefix for output artifacts.
-  - Default: VCF basename (if VCF is used)
+  - Default: basename of the first provided input file
 - `-L, --log-file <name>`: run log filename.
   - Default: `<prefix>.log`
 - `-f, --make-fasta`: write long-peptide FASTA output.

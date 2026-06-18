@@ -5,6 +5,7 @@ from dataclasses import dataclass
 class RunConfig:
     vcf_file: str
     fusion_file: str
+    splicing_file: str
     peptide_length: str
     output: str
     logfile: str

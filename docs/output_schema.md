@@ -58,7 +58,7 @@ SNV-specific columns:
 
 ## Fusion Output Columns
 
-Fusion runs reuse shared core and NetMHC columns, and add:
+Fusion and neosplicing junction runs reuse shared core and NetMHC columns, and add:
 - `fusion_id`
 - `Chr2`
 - `breakpoints`
@@ -69,6 +69,8 @@ Fusion runs reuse shared core and NetMHC columns, and add:
 - `spanning_coverage`
 - `left_breakpoint_distance`
 - `sites`
+
+For junction outputs, `Mutation_Origin` is `FUSION` or `NEOSPLICING`. `Mutation_Consequence` combines the reading frame and source, for example `in-frame_fusion` or `in-frame_splicing`.
 
 ## Run Reproducibility Report
 

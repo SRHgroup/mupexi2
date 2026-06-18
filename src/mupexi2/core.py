@@ -167,16 +167,35 @@ def main(args):
         if 'fus_fasta_printout' not in locals(): fus_fasta_printout = {}
 
         # print fasta file
-    if input_.fusion_file is not None:
+    if input_.fusion_file is not None or input_.splicing_file is not None:
 
-        print_ifnot_webserver('\nMuPeX: Starting mutant peptide extraction for fusion mutations', input_.webserver)
+        print_ifnot_webserver('\nMuPeX: Starting mutant peptide extraction for junction mutations', input_.webserver)
 
-        fus_info, fus_transcript_info, fus_counter = build_fusion_info(
-            fusion_file=input_.fusion_file,
-            webserver=None,
-            junction_filter=3,
-            spanning_filter=1
-        )
+        fus_info = []
+        fus_transcript_info = defaultdict(dict)
+        fus_counter = {}
+
+        def extend_fusion_inputs(path, event_source):
+            if path is None:
+                return
+            input_info, input_transcript_info, input_counter = build_fusion_info(
+                fusion_file=path,
+                webserver=input_.webserver,
+                junction_filter=3,
+                spanning_filter=1,
+                event_source=event_source
+            )
+            fus_info.extend(input_info)
+            for event_id, gene_map in input_transcript_info.items():
+                for gene_id, transcripts in gene_map.items():
+                    fus_transcript_info[event_id].setdefault(gene_id, []).extend(transcripts)
+            for frame, count in input_counter.items():
+                fus_counter['{}_{}'.format(event_source, frame)] = (
+                    fus_counter.get('{}_{}'.format(event_source, frame), 0) + count
+                )
+
+        extend_fusion_inputs(input_.fusion_file, 'fusion')
+        extend_fusion_inputs(input_.splicing_file, 'splicing')
 
         fus_peptide_info, fus_peptide_counters, fus_fasta_printout, fus_pepmatch = fusion_peptide_extraction(
             peptide_lengths=peptide_length, fus_info=fus_info,
@@ -237,8 +256,10 @@ def main(args):
     except:
         log_file = None
 
+    junction_output_name = junction_output_filename(input_.prefix, input_.fusion_file, input_.splicing_file)
     output_files = {None if input_.vcf_file is None else output_file: '{}_snv.mupexi'.format(input_.prefix),
-                    None if input_.fusion_file is None else fus_output_file: '{}_fus.mupexi'.format(input_.prefix)}
+                    None if (input_.fusion_file is None and input_.splicing_file is None) else fus_output_file:
+                        junction_output_name}
 
     move_output_files(outdir=input_.outdir, log_file=log_file, logfile_name=input_.logfile,
                       fasta_file=fasta_file, fasta_file_name=input_.fasta_file_name, output_files=output_files,
@@ -304,6 +325,10 @@ def check_input_paths(input_, peptide_lengths, species):
 
     if input_.vcf_file is not None:  # gotta create check_fusion_file too
         check_vcf_file(input_.vcf_file, input_.liftover, species, input_.webserver)
+    if input_.fusion_file is not None:
+        check_path(input_.fusion_file)
+    if input_.splicing_file is not None:
+        check_path(input_.splicing_file)
 
     check_netMHC_path(file_names['MHC'])
     check_path(input_.outdir)
@@ -1390,7 +1415,17 @@ def get_nearby_germlines(chrom, pos, germline_positions, peptide_length, primary
 ######
 
 
-def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, junction_filter=3, spanning_filter=1):
+def normalize_junction_reading_frame(reading_frame):
+    frame = str(reading_frame).strip().lower().replace('_', '-')
+    if frame in ('inframe', 'in-frame', 'in-frame-fusion'):
+        return 'in-frame'
+    if frame in ('outframe', 'out-of-frame', 'outofframe', 'frameshift', 'out-frame'):
+        return 'out-of-frame'
+    return frame
+
+
+def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, junction_filter=3, spanning_filter=1,
+                      event_source='fusion'):
     fus_df = read_dataset(fusion_file, index_col=None)
     if discarded_fusion_file is not None:
         if os.path.exists(discarded_fusion_file):
@@ -1403,8 +1438,19 @@ def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, juncti
                 webserver
             )
 
+    if 'gene1' in fus_df.columns and '#gene1' not in fus_df.columns:
+        fus_df = fus_df.rename(columns={'gene1': '#gene1'})
+    required_cols = ['#gene1', 'gene2', 'gene_id1', 'gene_id2', 'transcript_id1', 'transcript_id2',
+                     'discordant_mates', 'split_reads1', 'split_reads2', 'reading_frame', 'site1', 'site2',
+                     'breakpoint1', 'breakpoint2', 'peptide_sequence']
+    missing_cols = [col for col in required_cols if col not in fus_df.columns]
+    if missing_cols:
+        sys.exit('ERROR: {} input is missing required Arriba-like column(s): {}'.format(
+            event_source, ', '.join(missing_cols)))
+
     fus_df = fus_df.query('peptide_sequence.notna()', engine='python')  ### warning ###
     fus_df['split_reads'] = fus_df['split_reads1'] + fus_df['split_reads2']
+    fus_df['reading_frame'] = fus_df['reading_frame'].map(normalize_junction_reading_frame)
 
     fus_df = fus_df[(fus_df['discordant_mates'] > spanning_filter) & (fus_df['split_reads'] > junction_filter)]
 
@@ -1414,7 +1460,7 @@ def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, juncti
                              ['fusion_id', 'gene_id1', 'gene_id2', 'trans_id1', 'trans_id2',
                               'junction_coverage', 'spanning_coverage', 'reading_frame',
                               'sites', 'breakpoints', 'protein_sequence', 'left_breakpoint_distance', 'symbols',
-                              'normal_peptide', 'mismatches'])
+                              'normal_peptide', 'mismatches', 'event_source'])
 
     fus_transcript_info = defaultdict(dict)
     protein_positions = defaultdict(lambda: defaultdict(dict))
@@ -1427,9 +1473,9 @@ def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, juncti
             continue
 
         geneID1 = row['gene_id1']
-        geneID2 = row['gene_id1']
+        geneID2 = row['gene_id2']
         transID1 = row['transcript_id1']
-        transID2 = row['transcript_id1']
+        transID2 = row['transcript_id2']
         junction_coverage = row['discordant_mates']
         spanning_coverage = row['split_reads']
         reading_frame = row['reading_frame']
@@ -1447,9 +1493,9 @@ def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, juncti
         fus_info.append(Fusion_Info(fusion_id, geneID1, geneID2, transID1, transID2,
                                     junction_coverage, spanning_coverage, reading_frame,
                                     sites, breakpoints, protein_sequence, left_breakpoint_distance, symbols,
-                                    normal_peptide, mismatches))
+                                    normal_peptide, mismatches, event_source))
 
-        fus_transcript_info[fusion_id].setdefault('{}|{}'.format(geneID1, geneID2), []).append([transID1, transID1])
+        fus_transcript_info[fusion_id].setdefault('{}|{}'.format(geneID1, geneID2), []).append([transID1, transID2])
 
     if not fus_info:
         print_ifnot_webserver('\nNO RELEVANT FUSIONS found', webserver=webserver)
@@ -2412,6 +2458,9 @@ def extract_fusion_info(fusion_info_tuple, cancer_genes, printed_ids):
 
     normal_peptide = fusion_info_tuple.normal_peptide
     Mismatches = fusion_info_tuple.mismatches
+    event_source = getattr(fusion_info_tuple, 'event_source', 'fusion')
+    mutation_origin = 'NEOSPLICING' if event_source == 'splicing' else 'FUSION'
+    Mutation_Consequence = '{}_{}'.format(fusion_info_tuple.reading_frame, event_source)
 
     # Extract cancer genes if file is given
     if not cancer_genes is None:
@@ -2422,6 +2471,7 @@ def extract_fusion_info(fusion_info_tuple, cancer_genes, printed_ids):
     return {'fusion_id': fusion_id, 'Gene_ID': Gene_ID, 'Gene_ID2': Gene_ID2,
             'Transcript_ID': Transcript_ID, 'Transcript_ID2': Transcript_ID2,
             'Chr': Chr, 'Chr2': Chr2, 'Mutation_Consequence': Mutation_Consequence,
+            'Mutation_Origin': mutation_origin,
             'sites': sites, 'left_breakpoint_distance': left_breakpoint_distance,
             'junction_coverage': junction_coverage, 'spanning_coverage': spanning_coverage,
             'breakpoints': breakpoints, 'protein_sequence': protein_sequence, 'Cancer_Driver_Gene': cancer_gene,
@@ -2911,6 +2961,16 @@ def move_output_files(outdir, log_file, logfile_name, fasta_file, fasta_file_nam
         os.system('chmod -R a+rwx {}'.format(www_tmp_dir))
 
 
+def junction_output_filename(prefix, fusion_file, splicing_file):
+    if fusion_file is not None and splicing_file is not None:
+        return '{}_neojunctions.mupexi'.format(prefix)
+    if splicing_file is not None:
+        return '{}_neospl.mupexi'.format(prefix)
+    if fusion_file is not None:
+        return '{}_fus.mupexi'.format(prefix)
+    return None
+
+
 def write_run_report(input_, version, start_time, end_time, phasing_stats=None, vep_counters=None,
                      peptide_counters=None, fus_counter=None):
     report_path = os.path.join(input_.outdir, '{}_run_report.json'.format(input_.prefix))
@@ -2943,6 +3003,7 @@ def write_run_report(input_, version, start_time, end_time, phasing_stats=None, 
             'numpy': getattr(numpy, '__version__', 'unknown')
         },
         'run_config': {
+            'splicing_file': input_.splicing_file,
             'vcf_type': input_.vcf_type,
             'germlines': input_.germlines,
             'rna_edit': input_.rna_edit,
@@ -3018,11 +3079,12 @@ def usage():
           {call} [options]
 
         Input requirement:
-          At least one of --vcf-file or --fusion-file must be provided.
+          At least one of --vcf-file, --fusion-file, or --splicing must be provided.
 
         Core input options:
           -v, --vcf-file <file>         SNV/indel VCF input
           -z, --fusion-file <file>      Arriba-like fusion TSV input
+          -S, --splicing <file>         Arriba-like neosplicing junction TSV input
           -a, --alleles <list>          Comma-separated HLA alleles                [default: HLA-A02:01]
           -l, --length <spec>           Peptide length(s): 9 | 9-11 | 9,10,11      [default: 9]
           -e, --expression-file <file>  Expression table (ENST/ENSG <tab> mean)
@@ -3031,7 +3093,7 @@ def usage():
         Output/control options:
           -o, --output-file <name>      Output filename                              [default: <prefix>.mupexi]
           -d, --out-dir <dir>           Output directory                             [default: cwd]
-          -p, --prefix <name>           Prefix for output artifacts                  [default: VCF basename]
+          -p, --prefix <name>           Prefix for output artifacts                  [default: first input basename]
           -L, --log-file <name>         Log filename                                 [default: <prefix>.log]
           -f, --make-fasta              Also emit FASTA with long peptides
           -t, --keep-temp               Keep temporary files
@@ -3105,8 +3167,8 @@ def read_options(argv):
 
     try:
         optlist, args = getopt.getopt(argv,
-                                      'v:z:a:l:o:d:L:e:c:p:E:m:A:F:s:nftMwgh',
-                                      ['input-file=', 'fusion-file=', 'alleles=', 'length=', 'output-file=', 'out-dir=',
+                                      'v:z:S:a:l:o:d:L:e:c:p:E:m:A:F:s:nftMwgh',
+                                      ['input-file=', 'fusion-file=', 'splicing=', 'alleles=', 'length=', 'output-file=', 'out-dir=',
                                        'log-file=',
                                        'expression-file=', 'config-file=', 'prefix=', 'expression-type=',
                                        'mismatch-number=', 'assembly=', 'fork=', 'species=', 'netmhc-full-anal',
@@ -3148,6 +3210,7 @@ def read_options(argv):
         '-A': '--assembly',
         '-F': '--fork',
         '-s': '--species',
+        '-S': '--splicing',
         '-n': '--netmhc-full-anal'
     }
 
@@ -3167,22 +3230,24 @@ def read_options(argv):
     # Define values
     vcf_file = opts['-v'] if '-v' in list(opts.keys()) else None
     fusion_file = opts['-z'] if '-z' in list(opts.keys()) else None
+    splicing_file = opts['-S'] if '-S' in list(opts.keys()) else None
 
-    if vcf_file is None and fusion_file is None:
-        sys.exit('At least vcf file or fusion file must be provided, terminating...')
+    if vcf_file is None and fusion_file is None and splicing_file is None:
+        sys.exit('At least vcf file, fusion file, or splicing file must be provided, terminating...')
         usage()
-    elif fusion_file is None:
+    elif fusion_file is None and splicing_file is None:
         print('Fusion file is missing, chimeric junction antigens will not be calculated')
     elif vcf_file is None:
         print('VCF file is missing, SNV antigens will not be calculated')
     else:
-        print('Calculating neoantigens for both chimeric funtions and SNV')
+        print('Calculating neoantigens for SNV and junction inputs')
 
     peptide_length = opts['-l'] if '-l' in list(opts.keys()) else 9
     expression_file = opts['-e'] if '-e' in list(opts.keys()) else None
     expression_type = opts['-E'] if '-E' in list(opts.keys()) else 'transcript'
     webserver = opts['-w'] if '-w' in list(opts.keys()) else None
-    prefix = opts['-p'] if '-p' in list(opts.keys()) else vcf_file.split('/')[-1].split('.')[0]
+    first_input_file = next(path for path in [vcf_file, fusion_file, splicing_file] if path is not None)
+    prefix = opts['-p'] if '-p' in list(opts.keys()) else first_input_file.split('/')[-1].split('.')[0]
     output = opts['-o'] if '-o' in list(opts.keys()) else prefix + '.mupexi'
     outdir = opts['-d'] if '-d' in list(opts.keys()) else os.getcwd()
     logfile = opts['-L'] if '-L' in list(opts.keys()) else prefix + '.log'
@@ -3236,6 +3301,7 @@ def read_options(argv):
     inputinfo = RunConfig(
         vcf_file=vcf_file,
         fusion_file=fusion_file,
+        splicing_file=splicing_file,
         peptide_length=peptide_length,
         output=output,
         logfile=logfile,

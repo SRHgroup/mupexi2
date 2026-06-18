@@ -7,6 +7,7 @@ import pytest
 from mupexi2.core import (
     build_fusion_info,
     parse_genotype_state,
+    junction_output_filename,
     should_apply_context_variant,
     create_vep_compatible_vcf,
     extract_peptide_length,
@@ -48,6 +49,7 @@ def test_new_vcf_mode_defaults():
     assert opts.rna_edit is False
     assert opts.rnaedit_known_only is True
     assert opts.rnaedit_known_key == "KNOWN_RNAEDIT_DB"
+    assert opts.splicing_file is None
 
 
 def test_new_vcf_mode_parsing():
@@ -68,6 +70,28 @@ def test_new_vcf_mode_parsing():
     assert opts.normal_sample == "DNA_NORMAL"
     assert opts.rnaedit_known_only is False
     assert opts.rnaedit_known_key == "MY_KEY"
+
+
+def test_splicing_option_parsing_and_species_short_option():
+    opts = read_options(["-S", "sample.neosplicing.tsv"])
+    assert opts.splicing_file == "sample.neosplicing.tsv"
+    assert opts.species == "human"
+    assert opts.prefix == "sample"
+
+    opts = read_options(["-v", "dummy.vcf", "-s", "mouse"])
+    assert opts.splicing_file is None
+    assert opts.species == "mouse"
+
+    opts = read_options(["--splicing", "sample.neosplicing.tsv", "--species", "mouse_black6"])
+    assert opts.splicing_file == "sample.neosplicing.tsv"
+    assert opts.species == "mouse_black6"
+
+
+def test_junction_output_filename_cases():
+    assert junction_output_filename("sample", "fusions.tsv", None) == "sample_fus.mupexi"
+    assert junction_output_filename("sample", None, "splicing.tsv") == "sample_neospl.mupexi"
+    assert junction_output_filename("sample", "fusions.tsv", "splicing.tsv") == "sample_neojunctions.mupexi"
+    assert junction_output_filename("sample", None, None) is None
 
 
 def test_infer_source_set_from_info():
@@ -157,4 +181,28 @@ def test_build_fusion_info_ignores_missing_discarded_file(tmp_path):
         discarded_fusion_file=str(missing_discarded),
     )
     assert len(info) == 1
-    assert counters.get("inframe") == 1
+    assert counters.get("in-frame") == 1
+
+
+def test_build_fusion_info_accepts_splicing_arriba_like_rows(tmp_path):
+    splicing_tsv = tmp_path / "sample.neosplicing.tsv"
+    splicing_tsv.write_text(
+        "#gene1\tgene2\tgene_id1\tgene_id2\ttranscript_id1\ttranscript_id2\t"
+        "discordant_mates\tsplit_reads1\tsplit_reads2\treading_frame\tsite1\tsite2\t"
+        "breakpoint1\tbreakpoint2\tpeptide_sequence\tconfidence\tsample\tsource\n"
+        "ACAP3\tACAP3\tENSG00000131584\tENSG00000131584\tENST00000353662\tENST00000353662\t"
+        "10\t10\t0\tinframe\texon:E12:1297822-1297933\texon:E11:1298013-1298113\t"
+        "chr1:1297933\tchr1:1298030\tMVEAGK|ELHAAG\tmedium\tPat101_RNA_TUMOUR\tNEOSPLICING\n"
+    )
+    info, transcript_info, counters = build_fusion_info(
+        fusion_file=str(splicing_tsv),
+        webserver=None,
+        event_source="splicing",
+    )
+    assert len(info) == 1
+    assert info[0].event_source == "splicing"
+    assert info[0].reading_frame == "in-frame"
+    assert info[0].gene_id2 == "ENSG00000131584"
+    assert info[0].trans_id2 == "ENST00000353662"
+    assert counters.get("in-frame") == 1
+    assert list(transcript_info.values())[0] == {"ENSG00000131584|ENSG00000131584": [["ENST00000353662", "ENST00000353662"]]}
