@@ -6,6 +6,7 @@ import pytest
 
 from mupexi2.core import (
     build_fusion_info,
+    chopchop,
     parse_genotype_state,
     junction_output_filename,
     should_apply_context_variant,
@@ -206,3 +207,34 @@ def test_build_fusion_info_accepts_splicing_arriba_like_rows(tmp_path):
     assert info[0].trans_id2 == "ENST00000353662"
     assert counters.get("in-frame") == 1
     assert list(transcript_info.values())[0] == {"ENSG00000131584|ENSG00000131584": [["ENST00000353662", "ENST00000353662"]]}
+
+
+def test_build_fusion_info_filters_edge_pipe_junctions(tmp_path):
+    splicing_tsv = tmp_path / "sample.neosplicing.tsv"
+    splicing_tsv.write_text(
+        "#gene1\tgene2\tgene_id1\tgene_id2\ttranscript_id1\ttranscript_id2\t"
+        "discordant_mates\tsplit_reads1\tsplit_reads2\treading_frame\tsite1\tsite2\t"
+        "breakpoint1\tbreakpoint2\tpeptide_sequence\tconfidence\n"
+        "GENEA\tGENEA\tENSG000001\tENSG000001\tENST000001\tENST000001\t"
+        "10\t5\t0\tinframe\texonic\texonic\t1:1000\t1:1100\tAAA|BBBBBB\thigh\n"
+        "GENEB\tGENEB\tENSG000002\tENSG000002\tENST000002\tENST000002\t"
+        "10\t5\t0\tinframe\texonic\texonic\t1:2000\t1:2100\t|BBBBBBBBB\thigh\n"
+        "GENEC\tGENEC\tENSG000003\tENSG000003\tENST000003\tENST000003\t"
+        "10\t5\t0\tinframe\texonic\texonic\t1:3000\t1:3100\tCCCCCCCCC|\thigh\n"
+        "GENED\tGENED\tENSG000004\tENSG000004\tENST000004\tENST000004\t"
+        "10\t5\t0\toutframe\texonic\texonic\t1:4000\t1:4100\t|DDDDDDDDD\thigh\n"
+        "GENEE\tGENEE\tENSG000005\tENSG000005\tENST000005\tENST000005\t"
+        "10\t5\t0\toutframe\texonic\texonic\t1:5000\t1:5100\tEEEEEEEEE|\thigh\n"
+    )
+    info, _, counters = build_fusion_info(
+        fusion_file=str(splicing_tsv),
+        webserver=None,
+        event_source="splicing",
+    )
+    assert [row.protein_sequence for row in info] == ["AAA|BBBBBB", "|DDDDDDDDD"]
+    assert counters == {"in-frame": 1, "out-of-frame": 1}
+
+
+def test_chopchop_out_of_frame_left_edge_pipe_chops_downstream_until_end():
+    peptides = chopchop("|MVEAGKELHAAG", 9, mut_type="FUS", reading_frame="out-of-frame")
+    assert peptides == ["|MVEAGKELH", "|VEAGKELHA", "|EAGKELHAA", "|AGKELHAAG"]

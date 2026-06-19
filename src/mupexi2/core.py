@@ -1455,6 +1455,7 @@ def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, juncti
     fus_df = fus_df[(fus_df['discordant_mates'] > spanning_filter) & (fus_df['split_reads'] > junction_filter)]
 
     fus_info = []  # empty list
+    accepted_reading_frames = []
     # Creating named tuple
     Fusion_Info = namedtuple('Fusion_info',
                              ['fusion_id', 'gene_id1', 'gene_id2', 'trans_id1', 'trans_id2',
@@ -1467,9 +1468,17 @@ def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, juncti
 
     for index, row in fus_df.iterrows():
 
-        protein_sequence = row['peptide_sequence']
+        protein_sequence = str(row['peptide_sequence']).strip()
+        reading_frame = row['reading_frame']
 
         if '|' not in protein_sequence:
+            continue
+        pipe_pos = protein_sequence.find('|')
+        pipe_at_left_edge = pipe_pos == 0
+        pipe_at_right_edge = pipe_pos == len(protein_sequence) - 1
+        if pipe_at_right_edge:
+            continue
+        if reading_frame == 'in-frame' and pipe_at_left_edge:
             continue
 
         geneID1 = row['gene_id1']
@@ -1478,7 +1487,6 @@ def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, juncti
         transID2 = row['transcript_id2']
         junction_coverage = row['discordant_mates']
         spanning_coverage = row['split_reads']
-        reading_frame = row['reading_frame']
         sites = '{}|{}'.format(row['site1'], row['site2'])
         breakpoints = '{}|{}'.format(row['breakpoint1'], row['breakpoint2'])
         normal_peptide = None
@@ -1494,13 +1502,14 @@ def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, juncti
                                     junction_coverage, spanning_coverage, reading_frame,
                                     sites, breakpoints, protein_sequence, left_breakpoint_distance, symbols,
                                     normal_peptide, mismatches, event_source))
+        accepted_reading_frames.append(reading_frame)
 
         fus_transcript_info[fusion_id].setdefault('{}|{}'.format(geneID1, geneID2), []).append([transID1, transID2])
 
     if not fus_info:
         print_ifnot_webserver('\nNO RELEVANT FUSIONS found', webserver=webserver)
 
-    fus_counter = fus_df['reading_frame'].value_counts().to_dict()
+    fus_counter = pandas.Series(accepted_reading_frames).value_counts().to_dict()
 
     return fus_info, fus_transcript_info, fus_counter
 
@@ -1584,6 +1593,15 @@ def chopchop(aaSeq, peptide_length, mut_type='SNV', reading_frame='in-frame'):
         if '|' in aaSeq:
             peptides = []
             breakpoint_pos = aaSeq.find('|')
+            if reading_frame == 'out-of-frame' and breakpoint_pos == 0:
+                downstream_sequence = aaSeq.replace('|', '')
+                for i in range(len(downstream_sequence)):
+                    pep = downstream_sequence[i:i + peptide_length]
+                    if len(pep) < peptide_length:
+                        break
+                    peptides.append('|' + pep)
+                return peptides
+
             for i in range(pep_range):
 
                 pep_start = (breakpoint_pos - (peptide_length - i - 1))
