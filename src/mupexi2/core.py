@@ -1066,10 +1066,70 @@ def run_vep(vcf_sorted_file, webserver, tmp_dir, vep_path, vep_dir, keep_tmp, fi
     return vep_file
 
 
+def vep_default_uploaded_variation(chrom, pos, ref, alt):
+    """The Uploaded_variation Ensembl VEP gives a VCF record without an ID.
+
+    Mirrors ensembl-vep (release 95) Parser/VCF.pm create_VariationFeatures, which drops the first base when all
+    non-'*' alleles of an indel record share it, and Parser.pm validate_vf, which names the variant
+    chrom_start_allele-string. Returns None for structural/symbolic records, which VEP names differently.
+    """
+    if re.search(r'[<>\[\]]', alt):
+        return None
+    start = int(pos)
+    alts = alt.split(',')
+    is_indel = any(a.startswith(('D', 'I')) or len(a) != len(ref) for a in alts)
+    if len(alts) > 1:
+        if is_indel and len({allele[:1] for allele in [ref] + alts if '*' not in allele}) == 1:
+            ref = ref[1:] or '-'
+            start += 1
+            alts = [a if '*' in a else (a[1:] or '-') for a in alts]
+    elif is_indel and ref[:1] == alts[0][:1]:
+        ref = ref[1:] or '-'
+        alts = [alts[0][1:] or '-']
+        start += 1
+    return '{}_{}_{}'.format(chrom, start, '/'.join([ref] + alts))
+
+
+def keep_vep_file(keep_tmp, vep_file_name, vep_compatible_vcf, tmp_dir, file_prefix, outdir):
+    """Keep the VEP file (-t) with VEP's default Uploaded_variation names.
+
+    Internally VEP rows carry the per-record ID from create_vep_compatible_vcf. Tools that read the kept
+    <prefix>_vep.vep parse chrom_start_REF/ALT out of Uploaded_variation, so the kept copy gets VEP's default name
+    back, plus MUPEXI_RECORD_ID=<id> in Extra to trace each row to its record in <prefix>_vep_compatible_vcf.vcf.
+    """
+    if keep_tmp is None:
+        return
+    default_names = {}
+    with open(vep_compatible_vcf.name) as vcf:
+        for line in vcf:
+            if line.startswith('#'):
+                continue
+            columns = line.rstrip('\n').split('\t')
+            if len(columns) < 5:
+                continue
+            name = vep_default_uploaded_variation(columns[0], columns[1], columns[3], columns[4])
+            if name is not None:
+                default_names[columns[2]] = name
+    kept = NamedTemporaryFile(delete=False, dir=tmp_dir, mode='w')
+    with open(vep_file_name) as source, kept:
+        for line in source:
+            if line.startswith('#'):
+                kept.write(line)
+                continue
+            fields = line.rstrip('\n').split('\t')
+            record_id = fields[0].strip()
+            if record_id in default_names and len(fields) > 13:
+                fields[0] = default_names[record_id]
+                tag = 'MUPEXI_RECORD_ID={}'.format(record_id)
+                fields[13] = tag if fields[13].strip() in ('', '-') else '{};{}'.format(fields[13], tag)
+            kept.write('\t'.join(fields) + '\n')
+    keep_temp_file(keep_tmp, 'vep', kept.name, file_prefix, outdir, None, 'vep')
+
+
 def apply_vep_strandness_control(raw_vep_file, vep_compatible_vcf, tmp_dir, webserver, keep_tmp, file_prefix, outdir,
                                  rna_edit_enabled=False):
     if not rna_edit_enabled:
-        keep_temp_file(keep_tmp, 'vep', raw_vep_file.name, file_prefix, outdir, None, 'vep')
+        keep_vep_file(keep_tmp, raw_vep_file.name, vep_compatible_vcf, tmp_dir, file_prefix, outdir)
         return raw_vep_file, VEPStrandnessStats(
             total_vep_rows_read=0,
             total_unique_uploaded_variations=0,
@@ -1095,7 +1155,7 @@ def apply_vep_strandness_control(raw_vep_file, vep_compatible_vcf, tmp_dir, webs
         ),
         webserver
     )
-    keep_temp_file(keep_tmp, 'vep', filtered_vep_file.name, file_prefix, outdir, None, 'vep')
+    keep_vep_file(keep_tmp, filtered_vep_file.name, vep_compatible_vcf, tmp_dir, file_prefix, outdir)
     return filtered_vep_file, strandness_stats
 
 

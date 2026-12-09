@@ -13,7 +13,9 @@ from mupexi2.core import (
     build_vep_info,
     create_vep_compatible_vcf,
     infer_source_set_from_info,
+    keep_vep_file,
     primary_origin_label,
+    vep_default_uploaded_variation,
 )
 from mupexi2.vep_strandness_control import VEPStrandnessStats
 
@@ -141,3 +143,34 @@ def test_joined_germline_source_set_is_mixed_and_excluded(tmp_path):
     with open(out.name) as fh:
         kept = [line.split("\t")[1] for line in fh if not line.startswith("#")]
     assert kept == ["600"]
+
+
+@pytest.mark.parametrize("record, expected", [
+    (("1", "100", "A", "G"), "1_100_A/G"),                                      # SNV
+    (("1", "800", "CA", "AC"), "1_800_CA/AC"),                                  # MNV
+    (("1", "100", "A", "G,T"), "1_100_A/G/T"),                                  # multi-allelic SNV
+    (("10", "102362050", "CT", "C"), "10_102362051_T/-"),                       # deletion: anchor dropped
+    (("10", "102476042", "A", "AT"), "10_102476043_-/T"),                       # insertion: anchor dropped
+    (("10", "127061929", "ATTTT", "A,ATTTTTT"), "10_127061930_TTTT/-/TTTTTT"),  # multi-allelic indel, shared base
+    (("10", "22539912", "TGA", "*,T"), "10_22539913_GA/*/-"),                   # '*' allele is not trimmed
+    (("4", "3074945", "A", "G,ACCGCCGCCG"), "4_3074945_A/G/ACCGCCGCCG"),        # no shared first base: untrimmed
+    (("1", "100", "AT", "G"), "1_100_AT/G"),                                    # complex indel: untrimmed
+    (("1", "100", "A", "<DEL>"), None),                                         # symbolic: VEP names SVs differently
+])
+def test_vep_default_uploaded_variation_matches_vep(record, expected):
+    # Expected names follow ensembl-vep release 95 (Parser/VCF.pm, Parser.pm validate_vf), as seen in pre-ID-join
+    # MuPeXI2 *_vep.vep files.
+    assert vep_default_uploaded_variation(*record) == expected
+
+
+def test_kept_vep_file_has_vep_default_names(tmp_path):
+    vep, vep_vcf, ids = _write_inputs(tmp_path)
+    keep_vep_file(True, vep.name, vep_vcf, str(tmp_path), "P", str(tmp_path))
+    rows = [line.rstrip("\n").split("\t") for line in open(tmp_path / "P_vep.vep") if not line.startswith("#")]
+    names = {r[0] for r in rows}
+    assert "1_101_-/GGC" in names and "1_201_A/-" in names and "1_501_C/-" in names and "1_400_A/G" in names
+    assert not any("_mpx" in n for n in names)
+    by_name = {r[0]: r for r in rows}
+    assert by_name["1_101_-/GGC"][13].endswith("MUPEXI_RECORD_ID={}".format(ids[100]))
+    # The ID-keyed file used internally is untouched.
+    assert {line.split("\t")[0] for line in open(vep.name) if not line.startswith("#")} == set(ids.values())
