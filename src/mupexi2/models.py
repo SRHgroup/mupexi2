@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,9 @@ class ContextMutation:
     t_depth: object
     t_alt_count: object
     tumor_vaf: object
+    # Tumor GT/PS state of this context record's own VCF record (vcf.parse_genotype_state); decides whether it is
+    # on the same phased copy as the primary.
+    phase_state: object = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

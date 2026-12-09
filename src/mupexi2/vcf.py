@@ -15,9 +15,14 @@ def infer_source_set_from_info(info_field):
     info = parse_info_field(info_field)
     source_set = info.get('SOURCE_SET', None)
     if source_set is not None:
-        source_set = source_set.strip().upper()
-        if source_set in ('SOMATIC', 'GERMLINE', 'RNA_EDIT'):
-            return source_set
+        values = {value.strip().upper() for value in str(source_set).split(',') if value.strip()}
+        if len(values) == 1 and values <= {'SOMATIC', 'GERMLINE', 'RNA_EDIT'}:
+            return values.pop()
+        if 'GERMLINE' in values and values & {'SOMATIC', 'RNA_EDIT'}:
+            # A merged record (e.g. bcftools merge --info-rules SOURCE_SET:join) holding a germline call together
+            # with a somatic / RNA-edit call. Its ALT alleles cannot be attributed to a callset, so it must never be
+            # resolved through the SOMATIC/GERMLINE flags: it is neither a primary nor context.
+            return 'MIXED'
     if 'SOMATIC' in info:
         return 'SOMATIC'
     if 'GERMLINE' in info:

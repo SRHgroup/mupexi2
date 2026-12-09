@@ -802,11 +802,17 @@ def liftover_hg19(liftover, webserver, vcf_file, keep_tmp, outdir, file_prefix, 
     return vcf_final_file
 
 
+def vep_record_id(chrom, pos, record_index):
+    return '{}_{}_mpx{}'.format(chrom, pos, record_index)
+
+
 def create_vep_compatible_vcf(vcf_file, webserver, keep_tmp, outdir, file_prefix, tmp_dir, liftover, germlines=False,
                               rna_edit=False, rnaedit_known_only=True, rnaedit_known_key='KNOWN_RNAEDIT_DB'):
     print_ifnot_webserver('\tChange VCF to the VEP compatible', webserver)
     vcf_file_name = vcf_file if liftover is None else vcf_file.name
     vcf_sorted_file = NamedTemporaryFile(delete=False, dir=tmp_dir)
+    record_index = 0
+    mixed_pass_records = []
     with open_text_maybe_gzip(vcf_file_name) as source, open(vcf_sorted_file.name, 'w') as out:
         for line in source:
             if line.startswith('#'):
@@ -834,13 +840,27 @@ def create_vep_compatible_vcf(vcf_file, webserver, keep_tmp, outdir, file_prefix
             elif source_set == 'RNA_EDIT':
                 if rna_edit:
                     keep_record = (rnaedit_known_key in info_fields) if rnaedit_known_only else True
+            elif source_set == 'MIXED':
+                # Germline + somatic/RNA-edit in one record: a germline allele could become a primary. Fail closed.
+                if filter_value == 'PASS':
+                    mixed_pass_records.append('{}:{} {}>{}'.format(columns[0], columns[1], columns[3], columns[4]))
             else:
                 # Legacy mutect2 style: keep PASS.
                 keep_record = filter_value == 'PASS'
 
             if keep_record:
+                # A unique ID per record, which VEP echoes back as Uploaded_variation. build_vep_info joins VEP rows
+                # to their source record by this ID: VEP's Location drops the anchor base of indels and is not
+                # unique per record, so a (chrom, POS) join mislabels indels.
+                record_index += 1
+                columns[2] = vep_record_id(columns[0], columns[1], record_index)
                 out.write('\t'.join(columns) + '\n')
     vcf_sorted_file.close()
+    if mixed_pass_records:
+        print_ifnot_webserver('\tWARNING: excluded {} PASS record(s) whose SOURCE_SET joins GERMLINE with SOMATIC/RNA_EDIT '
+                              '(e.g. {}): their alleles cannot be attributed to a callset, so they are used neither as '
+                              'primary mutations nor as context'.format(len(mixed_pass_records), mixed_pass_records[0]),
+                              webserver)
 
     keep_temp_file(keep_tmp, 'vcf', vcf_sorted_file.name, file_prefix, outdir, None, 'vep_compatible_vcf')
 
@@ -1111,9 +1131,11 @@ def build_vep_info(vep_file, webserver, vep_compatible_vcf, peptide_length, tumo
 
     with open(vep_file.name) as f, open(vep_compatible_vcf.name) as vcf:
 
-        variant_types = {}
-        variant_edit_sig = {}
-        variant_phase = {}
+        # VEP rows are joined to their source VCF record by the record ID that create_vep_compatible_vcf wrote and
+        # VEP echoes as Uploaded_variation, never by position (see create_vep_compatible_vcf).
+        vcf_records = {}
+        duplicate_record_ids = set()
+        sourceset_mode = False
         context_positions = {}
         format_idx = None
         tumor_idx = None
@@ -1125,12 +1147,15 @@ def build_vep_info(vep_file, webserver, vep_compatible_vcf, peptide_length, tumo
                     format_idx = header.index('FORMAT')
                     tumor_idx, _, _, _ = resolve_sample_indices(header, tumor_sample, normal_sample)
                 continue
-            columns = line.strip().split("\t")
-            chrom_pos = (columns[0], columns[1])
+            columns = line.rstrip('\n').split("\t")
+            if len(columns) < 8:
+                continue
+            record_id = columns[2].strip()
             source_set = infer_source_set_from_info(columns[7])
-            variant_types[chrom_pos] = source_set
             info_dict = parse_info_field(columns[7])
-            variant_edit_sig[chrom_pos] = info_dict.get('EDIT_SIG', 'NA') if source_set == 'RNA_EDIT' else 'NA'
+            if 'SOURCE_SET' in info_dict:
+                sourceset_mode = True
+            phase_state = None
             tumor_vaf = 'NA'
             t_depth = 'NA'
             t_alt_count = 'NA'
@@ -1138,7 +1163,7 @@ def build_vep_info(vep_file, webserver, vep_compatible_vcf, peptide_length, tumo
                 format_keys = columns[format_idx].split(':')
                 sample_values = columns[tumor_idx].split(':') if len(columns) > tumor_idx else []
                 sample_map = dict(zip(format_keys, sample_values))
-                variant_phase[chrom_pos] = parse_genotype_state(sample_map.get('GT', ''), sample_map.get('PS', ''))
+                phase_state = parse_genotype_state(sample_map.get('GT', ''), sample_map.get('PS', ''))
                 tumor_ad = sample_map.get('AD', '')
                 if tumor_ad not in ('', '.', './.'):
                     ad_parts = tumor_ad.split(',')
@@ -1156,37 +1181,51 @@ def build_vep_info(vep_file, webserver, vep_compatible_vcf, peptide_length, tumo
                     tumor_vaf = sample_map['FA']
                 elif t_depth not in ('NA', 0) and t_depth != 0 and t_alt_count != 'NA':
                     tumor_vaf = '{:.6g}'.format(float(t_alt_count) / float(t_depth))
+            if record_id in ('', '.') or record_id in vcf_records or record_id in duplicate_record_ids:
+                # Without a unique ID a VEP row cannot be traced back to this record; such rows are left unresolved.
+                duplicate_record_ids.add(record_id)
+                vcf_records.pop(record_id, None)
+                continue
+            vcf_records[record_id] = {
+                'source': source_set,
+                'edit_sig': info_dict.get('EDIT_SIG', 'NA') if source_set == 'RNA_EDIT' else 'NA',
+                'phase_state': phase_state,
+                't_depth': t_depth,
+                't_alt_count': t_alt_count,
+                'tumor_vaf': tumor_vaf,
+            }
 
         for line in f.readlines():
             if line.startswith('#'):
                 continue
-            consequence = line.strip().split('\t')[6]
-
-            if consequence == 'missense_variant' or consequence == 'inframe_insertion':
-                chrom_pos = (line.strip().split('\t')[1].split(':')[0], line.strip().split('\t')[1].split(':')[1])
-                variant_type = variant_types.get((chrom_pos[0], chrom_pos[1]))
-            elif consequence == 'inframe_deletion':
-                chrom_pos = (line.strip().split('\t')[1].split(':')[0], line.strip().split('\t')[1].split(':')[1])
-                vep_to_vcf_pos = str(int(chrom_pos[1].split('-')[0])-1)
-                variant_type = variant_types.get((chrom_pos[0], vep_to_vcf_pos))
-            else:
+            fields = line.rstrip('\n').split('\t')
+            # Only single-residue missense context is registered: it is the only context missense_variant_peptide
+            # applies (inframe indel and multi-codon context are not implemented there).
+            if fields[6] != 'missense_variant':
                 continue
+            record = vcf_records.get(fields[0].strip())
+            if record is None or record['source'] not in ('GERMLINE', 'SOMATIC', 'RNA_EDIT'):
+                continue
+            ctx_protein_pos = fields[9].strip()
+            aa_parts = fields[10].strip().split('/')
+            if not ctx_protein_pos.isdigit() or len(aa_parts) != 2 or len(aa_parts[0]) != 1 or len(aa_parts[1]) != 1:
+                continue
+            chrom_pos = tuple(fields[1].split(':', 1))
+            ctx_id = '{}_{}_{}/{}'.format(chrom_pos[0], chrom_pos[1], aa_parts[0], aa_parts[1])
+            context_positions[chrom_pos] = ContextMutation(
+                consequence=fields[6],
+                protein_pos=ctx_protein_pos,
+                aa_change=fields[10].strip(),
+                source=record['source'],
+                mutation_id=ctx_id,
+                t_depth=record['t_depth'],
+                t_alt_count=record['t_alt_count'],
+                tumor_vaf=record['tumor_vaf'],
+                phase_state=record['phase_state']
+            )
 
-            if variant_type in ('GERMLINE', 'SOMATIC', 'RNA_EDIT'):
-                aa_normal_ctx, aa_mut_ctx = line.strip().split('\t')[10].split('/')
-                ctx_id = '{}_{}_{}/{}'.format(chrom_pos[0], chrom_pos[1], aa_normal_ctx, aa_mut_ctx)
-                variant_info = ContextMutation(
-                    consequence=consequence,
-                    protein_pos=line.strip().split('\t')[9],
-                    aa_change=line.strip().split('\t')[10],
-                    source=variant_type,
-                    mutation_id=ctx_id,
-                    t_depth=t_depth,
-                    t_alt_count=t_alt_count,
-                    tumor_vaf=tumor_vaf
-                )
-                context_positions[chrom_pos] = variant_info
-
+    unresolved_primary_ids = set()
+    unknown_source_primary_ids = set()
     with open(vep_file.name) as f:
 
         for i, line in enumerate(f.readlines()):
@@ -1220,20 +1259,25 @@ def build_vep_info(vep_file, webserver, vep_compatible_vcf, peptide_length, tumo
                 prot_pos, prot_pos_to = line[9].split('-')
             else:
                 prot_pos, prot_pos_to = line[9].strip(), None
-            variant_type = variant_types.get((chr_, genome_pos), 'UNKNOWN')
-            edit_sig = variant_edit_sig.get((chr_, genome_pos), 'NA')
-            if variant_type == 'GERMLINE':
+            record = vcf_records.get(mutation_id)
+            if record is None:
+                # A row that cannot be traced to its VCF record must never be guessed into a primary.
+                unresolved_primary_ids.add(mutation_id)
+                continue
+            variant_type = record['source']
+            if variant_type not in ('SOMATIC', 'RNA_EDIT', 'UNKNOWN'):
                 # Germline variants are context-only and never become primary output rows.
                 continue
-
-            primary_phase_state = variant_phase.get((chr_, genome_pos), None)
-            if variant_type in ('SOMATIC', 'RNA_EDIT', 'UNKNOWN'):
-                nearby_germlines = get_nearby_germlines(chr_, genome_pos, context_positions, peptide_length,
-                                                        primary_phase_state, variant_phase, phasing_stats,
-                                                        include_all_sources=superpeptides,
-                                                        context_qc_thresholds=context_qc_thresholds)
-            else:
-                nearby_germlines = None
+            if variant_type == 'UNKNOWN' and sourceset_mode:
+                # With SOURCE_SET present, only records tagged SOMATIC or RNA_EDIT may be primaries.
+                unknown_source_primary_ids.add(mutation_id)
+                continue
+            edit_sig = record['edit_sig']
+            primary_phase_state = record['phase_state']
+            nearby_germlines = get_nearby_germlines(chr_, genome_pos, context_positions, peptide_length,
+                                                    primary_phase_state, None, phasing_stats,
+                                                    include_all_sources=superpeptides,
+                                                    context_qc_thresholds=context_qc_thresholds)
             mutation_id_vep = '{}_{}_{}/{}'.format(chr_, genome_pos, aa_normal, aa_mutation)
             # Generate dict of dicts (dependent on both mutation ID and gene ID)
             # then set the default value of the key to be a list and append the transcript id
@@ -1274,6 +1318,18 @@ def build_vep_info(vep_file, webserver, vep_compatible_vcf, peptide_length, tumo
 
             # save previous mutation ID
             previous_mutation_id_vep = mutation_id_vep
+
+    if unknown_source_primary_ids:
+        print_ifnot_webserver('\tWARNING: skipped {} protein-changing VCF record(s) without SOURCE_SET=SOMATIC or '
+                              'RNA_EDIT (e.g. {}); only those may become primary mutations'.format(
+                                  len(unknown_source_primary_ids), min(unknown_source_primary_ids)), webserver)
+    if unresolved_primary_ids:
+        message = ('{} protein-changing VEP Uploaded_variation value(s) (e.g. {}) do not match a unique record ID in '
+                   'the VEP-compatible VCF'.format(len(unresolved_primary_ids), min(unresolved_primary_ids)))
+        if not vep_info:
+            sys.exit('\nERROR: {}. MuPeXI joins VEP rows to VCF records by ID; was the VEP file produced from this '
+                     'VCF?\n'.format(message))
+        print_ifnot_webserver('\tWARNING: skipped {}'.format(message), webserver)
 
     if not vep_info:
         sys.exit(
@@ -1361,7 +1417,9 @@ def get_nearby_germlines(chrom, pos, germline_positions, peptide_length, primary
             continue
         if g_chrom == chrom and str(g_pos) == str(pos):
             continue
-        candidate_phase_state = variant_phase.get((g_chrom, g_pos), None)
+        candidate_phase_state = getattr(info, 'phase_state', None)
+        if candidate_phase_state is None:
+            candidate_phase_state = variant_phase.get((g_chrom, g_pos), None)
         is_near = False
         g_interval = parse_interval(g_pos)
         if g_interval is None:
@@ -2383,6 +2441,16 @@ def build_netMHC(netMHC_file, webserver, affinity):
     return net_mhc
 
 
+def primary_origin_label(variant_type):
+    """Mutation_Origin of a primary mutation. Germline variants are context only and can never be primaries."""
+    if variant_type == 'RNA_EDIT':
+        return 'RNA_EDIT'
+    if variant_type in ('SOMATIC', 'UNKNOWN'):
+        return 'SOMATIC'
+    raise ValueError('a {} variant reached the primary mutation output; only somatic and RNA-edit variants may be '
+                     'primaries'.format(variant_type))
+
+
 def extract_snv_info(snv_info_tuple, mutant_peptide, normal_peptide, proteome_reference, protein_positions,
                      transcript_info,
                      snv_qc, cancer_genes, reference_peptides, webserver, print_mismatch, printed_ids):
@@ -2397,7 +2465,7 @@ def extract_snv_info(snv_info_tuple, mutant_peptide, normal_peptide, proteome_re
     superpeptide = snv_info_tuple[7] if len(snv_info_tuple) > 7 else 'No'
     context_mutation_types = snv_info_tuple[8] if len(snv_info_tuple) > 8 else 'NA'
     context_mutation_ids = snv_info_tuple[9] if len(snv_info_tuple) > 9 else 'NA'
-    primary_origin = 'RNA_EDIT' if mutation_info.variant_type == 'RNA_EDIT' else 'SOMATIC'
+    primary_origin = primary_origin_label(mutation_info.variant_type)
     s_count = (1 if primary_origin == 'SOMATIC' else 0) + int(context_source_counts.get('S', 0))
     g_count = int(context_source_counts.get('G', 0))
     r_count = (1 if primary_origin == 'RNA_EDIT' else 0) + int(context_source_counts.get('R', 0))

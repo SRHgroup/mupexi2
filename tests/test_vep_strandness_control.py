@@ -4,6 +4,7 @@ from mupexi2.core import build_vep_info
 from mupexi2.vep_strandness_control import (
     choose_keep_strand,
     collect_rna_edit_positions,
+    collect_rna_edit_record_ids,
     filter_vep_file_by_rna_edit_strandness,
     filter_vep_rows_by_rna_edit_strandness,
     parse_vep_row,
@@ -43,11 +44,13 @@ def make_vep_row(
     return "\t".join(fields) + "\n"
 
 
-def make_vcf_text(source_set="RNA_EDIT"):
+def make_vcf_text(source_set="RNA_EDIT", record_id="var1"):
+    # record_id mirrors the unique ID create_vep_compatible_vcf writes and VEP echoes as Uploaded_variation.
     return (
         "##fileformat=VCFv4.2\n"
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tDNA_NORMAL\tTUMOR\n"
-        "1\t100\t.\tA\tG\t.\tPASS\tSOURCE_SET={}\tGT:AD:AF:PS\t0/0:12,0:0.0:.\t0|1:10,5:0.33:17005\n".format(source_set)
+        "1\t100\t{}\tA\tG\t.\tPASS\tSOURCE_SET={}\tGT:AD:AF:PS\t0/0:12,0:0.0:.\t0|1:10,5:0.33:17005\n".format(
+            record_id, source_set)
     )
 
 
@@ -143,3 +146,34 @@ def test_collect_rna_edit_positions_from_vcf(tmp_path):
     vcf_path = tmp_path / "input.vcf"
     vcf_path.write_text(make_vcf_text())
     assert collect_rna_edit_positions(str(vcf_path)) == {("1", "100")}
+
+
+def test_strandness_control_identifies_rna_edits_by_record_id(tmp_path):
+    # A somatic 1-bp deletion at VCF POS 99 has VEP Location 1:100, the POS of an RNA edit. Matching on Location
+    # would strand-filter the deletion as if it were an RNA edit; the record ID join must not.
+    vcf_path = tmp_path / "input.vcf"
+    vcf_path.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tDNA_NORMAL\tTUMOR\n"
+        "1\t99\tsom1\tTC\tT\t.\tPASS\tSOURCE_SET=SOMATIC\tGT\t0/0\t0/1\n"
+        "1\t100\tedit1\tA\tG\t.\tPASS\tSOURCE_SET=RNA_EDIT\tGT\t0/0\t0/1\n"
+    )
+    assert collect_rna_edit_record_ids(str(vcf_path)) == {"edit1"}
+    rows = [
+        make_vep_row("som1", "ENST000002", "frameshift_variant", -1, amino_acids="K/X"),
+        make_vep_row("som1", "ENST000001", "frameshift_variant", 1, amino_acids="P/X"),
+        make_vep_row("edit1", "ENST000002", "missense_variant,NMD_transcript_variant", -1, amino_acids="Y/C"),
+        make_vep_row("edit1", "ENST000001", "missense_variant", 1, amino_acids="I/V"),
+    ]
+    kept, stats = filter_vep_rows_by_rna_edit_strandness(
+        rows, collect_rna_edit_positions(str(vcf_path)), collect_rna_edit_record_ids(str(vcf_path)))
+    kept_ids = [parse_vep_row(row).uploaded_variation for row in kept]
+    assert kept_ids.count("som1") == 2
+    assert kept_ids.count("edit1") == 1
+    assert stats.rna_edit_uploaded_variations_considered == 1
+
+
+def test_collect_rna_edit_record_ids_requires_unique_ids(tmp_path):
+    vcf_path = tmp_path / "input.vcf"
+    vcf_path.write_text(make_vcf_text(record_id="."))
+    assert collect_rna_edit_record_ids(str(vcf_path)) is None

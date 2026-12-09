@@ -168,7 +168,31 @@ def choose_keep_strand(rows):
     return min(rows_by_strand, key=strand_score)
 
 
-def filter_vep_rows_by_rna_edit_strandness(vep_rows, rna_edit_positions):
+def collect_rna_edit_record_ids(vcf_path):
+    """IDs of the RNA_EDIT records, or None when the VCF does not carry a unique ID per record.
+
+    create_vep_compatible_vcf writes a unique ID per record, which VEP echoes as Uploaded_variation, so a VEP row
+    can be traced to its exact record. A Location == POS match cannot do that for indels (VEP drops the anchor base).
+    """
+    rna_edit_ids = set()
+    seen = set()
+    with open(vcf_path) as handle:
+        for line in handle:
+            if line.startswith('#'):
+                continue
+            columns = line.rstrip('\n').split('\t')
+            if len(columns) < 8:
+                continue
+            record_id = columns[2].strip()
+            if record_id in ('', '.') or record_id in seen:
+                return None
+            seen.add(record_id)
+            if infer_source_set_from_info(columns[7]) == 'RNA_EDIT':
+                rna_edit_ids.add(record_id)
+    return rna_edit_ids
+
+
+def filter_vep_rows_by_rna_edit_strandness(vep_rows, rna_edit_positions, rna_edit_record_ids=None):
     parsed_rows = []
     rows_by_uploaded_variation = defaultdict(list)
     uploaded_variation_order = []
@@ -188,8 +212,12 @@ def filter_vep_rows_by_rna_edit_strandness(vep_rows, rna_edit_positions):
 
     for uploaded_variation in uploaded_variation_order:
         rows = rows_by_uploaded_variation[uploaded_variation]
-        location_keys = {_location_key(row.location) for row in rows}
-        is_rna_edit = any(location_key in rna_edit_positions for location_key in location_keys if location_key is not None)
+        if rna_edit_record_ids is not None:
+            is_rna_edit = uploaded_variation in rna_edit_record_ids
+        else:
+            location_keys = {_location_key(row.location) for row in rows}
+            is_rna_edit = any(location_key in rna_edit_positions for location_key in location_keys
+                              if location_key is not None)
         if not is_rna_edit:
             continue
 
@@ -227,7 +255,8 @@ def filter_vep_rows_by_rna_edit_strandness(vep_rows, rna_edit_positions):
 def filter_vep_file_by_rna_edit_strandness(input_path, output_path, vcf_path):
     header_lines, vep_rows = read_vep_file(input_path)
     rna_edit_positions = collect_rna_edit_positions(vcf_path)
-    kept_rows, stats = filter_vep_rows_by_rna_edit_strandness(vep_rows, rna_edit_positions)
+    rna_edit_record_ids = collect_rna_edit_record_ids(vcf_path)
+    kept_rows, stats = filter_vep_rows_by_rna_edit_strandness(vep_rows, rna_edit_positions, rna_edit_record_ids)
     with open(output_path, 'w') as out:
         for line in header_lines:
             out.write(line)
