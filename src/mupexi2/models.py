@@ -56,6 +56,15 @@ class ContextMutation:
     # Tumor GT/PS state of this context record's own VCF record (vcf.parse_genotype_state); decides whether it is
     # on the same phased copy as the primary.
     phase_state: object = field(default=None, compare=False)
+    # VEP Feature (transcript) the protein coordinates below belong to. Protein positions are transcript specific,
+    # so a context may only be applied to a primary annotated on this same transcript.
+    trans_id: str = None
+    # Residues this context replaces, 1-based and inclusive, in trans_id's protein. A pure insertion has an empty
+    # range (ref_end == ref_start - 1): alt_aa goes in before ref_start.
+    ref_start: object = None
+    ref_end: object = None
+    # Residues put in their place ('' for a pure deletion).
+    alt_aa: str = None
 
 
 @dataclass(frozen=True)

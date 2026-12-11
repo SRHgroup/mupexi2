@@ -1259,29 +1259,39 @@ def build_vep_info(vep_file, webserver, vep_compatible_vcf, peptide_length, tumo
             if line.startswith('#'):
                 continue
             fields = line.rstrip('\n').split('\t')
-            # Only single-residue missense context is registered: it is the only context missense_variant_peptide
-            # applies (inframe indel and multi-codon context are not implemented there).
-            if fields[6] != 'missense_variant':
+            # The primary loop reads the first consequence of a comma-separated list; context registration has to
+            # agree with it, or a row like 'missense_variant,splice_region_variant' is never used as context.
+            ctx_consequence = fields[6].split(',')[0].strip()
+            if ctx_consequence not in ('missense_variant', 'inframe_insertion', 'inframe_deletion'):
                 continue
             record = vcf_records.get(fields[0].strip())
             if record is None or record['source'] not in ('GERMLINE', 'SOMATIC', 'RNA_EDIT'):
                 continue
-            ctx_protein_pos = fields[9].strip()
-            aa_parts = fields[10].strip().split('/')
-            if not ctx_protein_pos.isdigit() or len(aa_parts) != 2 or len(aa_parts[0]) != 1 or len(aa_parts[1]) != 1:
+            ctx_transcript = fields[4].strip()
+            if not ctx_transcript:
                 continue
+            protein_change = parse_context_protein_change(fields[9].strip(), fields[10].strip())
+            if protein_change is None:
+                continue
+            ref_start, ref_end, alt_aa = protein_change
             chrom_pos = tuple(fields[1].split(':', 1))
-            ctx_id = '{}_{}_{}/{}'.format(chrom_pos[0], chrom_pos[1], aa_parts[0], aa_parts[1])
-            context_positions[chrom_pos] = ContextMutation(
-                consequence=fields[6],
-                protein_pos=ctx_protein_pos,
+            ctx_id = '{}_{}_{}'.format(chrom_pos[0], chrom_pos[1], fields[10].strip())
+            # Protein coordinates differ between transcripts of the same gene, so a context is stored per
+            # transcript and only applied to primaries annotated on that same transcript.
+            context_positions[(chrom_pos[0], chrom_pos[1], ctx_transcript)] = ContextMutation(
+                consequence=ctx_consequence,
+                protein_pos=str(ref_start),
                 aa_change=fields[10].strip(),
                 source=record['source'],
                 mutation_id=ctx_id,
                 t_depth=record['t_depth'],
                 t_alt_count=record['t_alt_count'],
                 tumor_vaf=record['tumor_vaf'],
-                phase_state=record['phase_state']
+                phase_state=record['phase_state'],
+                trans_id=ctx_transcript,
+                ref_start=ref_start,
+                ref_end=ref_end,
+                alt_aa=alt_aa
             )
 
     unresolved_primary_ids = set()
@@ -1337,7 +1347,8 @@ def build_vep_info(vep_file, webserver, vep_compatible_vcf, peptide_length, tumo
             nearby_germlines = get_nearby_germlines(chr_, genome_pos, context_positions, peptide_length,
                                                     primary_phase_state, None, phasing_stats,
                                                     include_all_sources=superpeptides,
-                                                    context_qc_thresholds=context_qc_thresholds)
+                                                    context_qc_thresholds=context_qc_thresholds,
+                                                    transcript=transID)
             mutation_id_vep = '{}_{}_{}/{}'.format(chr_, genome_pos, aa_normal, aa_mutation)
             # Generate dict of dicts (dependent on both mutation ID and gene ID)
             # then set the default value of the key to be a list and append the transcript id
@@ -1426,10 +1437,47 @@ def build_vep_info(vep_file, webserver, vep_compatible_vcf, peptide_length, tumo
 
     return vep_info, vep_counters, transcript_info, protein_positions
 
+
+def parse_context_protein_change(protein_position, amino_acids):
+    """Resolve a VEP context row to the protein residues it replaces and the residues it puts there.
+
+    Returns (ref_start, ref_end, alt_aa) in 1-based protein coordinates of the row's own transcript, where
+    normal residues ref_start..ref_end (inclusive) become alt_aa. A pure insertion gets an empty reference
+    range (ref_end == ref_start - 1) and goes in before ref_start. Returns None for a row whose effect on the
+    protein cannot be read off unambiguously (stop codons, unknown residues, ranges that disagree with the
+    reported amino acids), so that such a row is never applied to a peptide.
+    """
+    aa_parts = amino_acids.split('/')
+    if len(aa_parts) != 2:
+        return None
+    ref_aa, alt_aa = aa_parts[0].strip(), aa_parts[1].strip()
+    ref_aa = '' if ref_aa == '-' else ref_aa
+    alt_aa = '' if alt_aa == '-' else alt_aa
+    if re.match(r'^[A-Z]*$', ref_aa) is None or re.match(r'^[A-Z]*$', alt_aa) is None:
+        return None
+    if not ref_aa and not alt_aa:
+        return None
+    pos_parts = protein_position.strip().split('-')
+    if len(pos_parts) > 2 or not all(part.isdigit() for part in pos_parts):
+        return None
+    pos_start = int(pos_parts[0])
+    pos_end = int(pos_parts[-1])
+    if pos_end < pos_start or pos_start < 1:
+        return None
+    if not ref_aa:
+        # VEP reports a pure insertion between two residues as the flanking range, e.g. 10-11 with '-/GG'.
+        if pos_end != pos_start + 1:
+            return None
+        return (pos_end, pos_end - 1, alt_aa)
+    if len(ref_aa) != pos_end - pos_start + 1:
+        return None
+    return (pos_start, pos_end, alt_aa)
+
+
 #### function to get germlines surrounding a somatic with a given peptide length. returns a dict with position:AAchange
 
 def get_nearby_germlines(chrom, pos, germline_positions, peptide_length, primary_phase_state=None, variant_phase=None,
-                         phasing_stats=None, include_all_sources=False, context_qc_thresholds=None):
+                         phasing_stats=None, include_all_sources=False, context_qc_thresholds=None, transcript=None):
     def parse_interval(pos_str):
         if pos_str is None:
             return None
@@ -1471,12 +1519,20 @@ def get_nearby_germlines(chrom, pos, germline_positions, peptide_length, primary
     if pos_interval is None:
         return None
 
-    for (g_chrom, g_pos), info in germline_positions.items():
+    for context_key, info in germline_positions.items():
+        g_chrom, g_pos = context_key[0], context_key[1]
         source_set = info.source
         if (not include_all_sources) and source_set != 'GERMLINE':
             continue
         if g_chrom == chrom and str(g_pos) == str(pos):
             continue
+        if transcript is not None:
+            # Protein positions only mean something within the transcript they were annotated on.
+            context_transcript = getattr(info, 'trans_id', None)
+            if context_transcript is None and len(context_key) > 2:
+                context_transcript = context_key[2]
+            if context_transcript != transcript:
+                continue
         candidate_phase_state = getattr(info, 'phase_state', None)
         if candidate_phase_state is None:
             candidate_phase_state = variant_phase.get((g_chrom, g_pos), None)
@@ -1937,6 +1993,82 @@ def mutation_sequence_creation(mutation_info, proteome_reference, genome_referen
     return peptide_sequence_info
 
 
+# missense_variant_peptide
+ContextEdit = namedtuple('context_edit', ['start', 'end', 'alt', 'source', 'mutation_id'])
+
+
+# missense_variant_peptide
+def resolve_context_edits(nearby_germlines, lower_index, window_length, primary_prot_pos, primary_prot_end=None):
+    """Turn the context variants of a primary into edits of its long-peptide window.
+
+    Coordinates are 0-based window coordinates: normal_sequence[start:end] becomes alt. Residue p of the
+    protein sits at window index p - 1 - lower_index. A context is dropped unless its whole effect fits inside
+    the window, and never replaces a residue the primary mutation changes (primary_prot_pos..primary_prot_end,
+    a range for an MNV that spans two codons).
+    """
+    primary_prot_end = primary_prot_pos if primary_prot_end is None else primary_prot_end
+    edits = []
+    if not nearby_germlines:
+        return edits
+    for key, info in sorted(nearby_germlines.items()):
+        ref_start = getattr(info, 'ref_start', None)
+        ref_end = getattr(info, 'ref_end', None)
+        alt_aa = getattr(info, 'alt_aa', None)
+        if ref_start is None or ref_end is None or alt_aa is None:
+            # A context without resolved protein coordinates can only be read as a single-residue substitution.
+            if info.consequence != 'missense_variant' or not str(info.protein_pos).isdigit():
+                continue
+            ref_start = ref_end = int(info.protein_pos)
+            alt_aa = info.aa_change.split('/')[-1]
+        ref_length = ref_end - ref_start + 1
+        if ref_length > 0 and ref_start <= primary_prot_end and ref_end >= primary_prot_pos:
+            # A context must never take the place of a primary residue: the peptide would then carry the
+            # context change alone while still being reported as the primary mutation's peptide. Two variants
+            # in one codon cannot be combined from VEP's per-variant amino acids either, and an MNV primary
+            # already spells out the tumour haplotype of every base it covers.
+            continue
+        if len(alt_aa) != max(ref_length, 0) and info.source != 'GERMLINE':
+            # Length-changing context is only implemented for germline variants (see missense_variant_peptide).
+            continue
+        start = ref_start - 1 - lower_index
+        end = start + max(ref_length, 0)
+        if start < 0 or end > window_length:
+            continue
+        edits.append(ContextEdit(start, end, alt_aa, info.source, info.mutation_id))
+
+    accepted = []
+    last_end = -1
+    for edit in sorted(edits, key=lambda e: (e.start, e.end)):
+        if edit.start < last_end:
+            # Two context variants touching the same residues cannot be combined reliably.
+            continue
+        accepted.append(edit)
+        last_end = max(last_end, edit.end)
+    return accepted
+
+
+# missense_variant_peptide
+def apply_window_edits(sequence, edits):
+    """Apply non-overlapping, position-sorted edits to a sequence.
+
+    Returns the edited sequence and, per edit, the 1-based position its first residue got in it, so that a
+    context keeps its reported position when another context changed the residue count before it.
+    """
+    pieces = []
+    positions = []
+    cursor = 0
+    length = 0
+    for edit in edits:
+        pieces.append(sequence[cursor:edit.start])
+        length += edit.start - cursor
+        positions.append(length + 1)
+        pieces.append(edit.alt)
+        length += len(edit.alt)
+        cursor = edit.end
+    pieces.append(sequence[cursor:])
+    return ''.join(pieces), positions
+
+
 # peptide_extraction > mutation_sequence_creation
 def missense_variant_peptide(proteome_reference, mutation_info, peptide_length, PeptideSequenceInfo, superpeptides=False):
     asserted_proteome = reference_assertion(proteome_reference, mutation_info, reference_type='proteome')
@@ -1944,41 +2076,48 @@ def missense_variant_peptide(proteome_reference, mutation_info, peptide_length, 
     index = index_creator(mutation_info.prot_pos, peptide_length, aaseq, cdna_pos_start=None, index_type='amino_acid',
                           codon=None, frame_type=None)
     normal_sequence = aaseq[index.lower_index:index.higher_index]
-    base_mutation_sequence = normal_sequence[:index.mutation_peptide_position - 1] + mutation_info.aa_mut + normal_sequence[
-                                                                                                            index.mutation_peptide_position:]
-    mutation_sequence = base_mutation_sequence
+    primary_index = index.mutation_peptide_position - 1
+    base_mutation_sequence = normal_sequence[:primary_index] + mutation_info.aa_mut + \
+        normal_sequence[primary_index + 1:]
     consequence = 'M'
     relative_germline_positions = None
     relative_context_sources = None
-    
-    if mutation_info.nearby_germlines:
+
+    primary_prot_end = int(mutation_info.prot_pos)
+    if mutation_info.prot_pos_to is not None and str(mutation_info.prot_pos_to).strip().isdigit():
+        primary_prot_end = max(primary_prot_end, int(mutation_info.prot_pos_to))
+    context_edits = resolve_context_edits(mutation_info.nearby_germlines, index.lower_index, len(normal_sequence),
+                                          int(mutation_info.prot_pos), primary_prot_end)
+    primary_edit = ContextEdit(primary_index, primary_index + 1, mutation_info.aa_mut, 'PRIMARY', None)
+    all_edits = sorted(context_edits + [primary_edit], key=lambda e: (e.start, e.end))
+    mutation_sequence, edit_positions = apply_window_edits(normal_sequence, all_edits)
+    mutation_position = index.mutation_peptide_position
+    if context_edits:
         relative_germline_positions = []
         relative_context_sources = []
-        somatic_pos = int(mutation_info.prot_pos)
-        for chrom_pos, info in mutation_info.nearby_germlines.items():
-            germline_consequence = info.consequence
-            germline_dist_to_somatic = abs(somatic_pos - int(info.protein_pos))
-            if germline_consequence == 'missense_variant' and germline_dist_to_somatic < peptide_length:
-                germline_position = info.protein_pos
-                AA_change = info.aa_change.split('/')[1]
-                context_source = info.source
-                context_mutation_id = info.mutation_id
-                germline_index = int(germline_position) - index.lower_index
-                mutation_sequence = mutation_sequence[:germline_index - 1] + AA_change + mutation_sequence[germline_index:]
-                if context_source == 'GERMLINE':
-                    relative_germline_positions.append(germline_index)
-                relative_context_sources.append((germline_index, context_source, context_mutation_id))
-
-            elif germline_consequence == 'inframe_insertion':  #### to do
+        for edit, position in zip(all_edits, edit_positions):
+            if edit.source == 'PRIMARY':
+                # A germline inframe indel before the primary moves it within the long peptide.
+                mutation_position = position
                 continue
+            if edit.source == 'GERMLINE':
+                relative_germline_positions.append(position)
+            relative_context_sources.append((position, edit.source, edit.mutation_id))
 
-            elif germline_consequence == 'inframe_deletion': #### to do
-                continue
+    # The normal sequence is chopped in step with the mutated one, so a context that changes the residue count
+    # (a germline inframe indel) has to be applied to it as well; germline residues are the patient's own.
+    # Length-changing somatic / RNA-edit context is not applied at all (resolve_context_edits drops it): its
+    # residues are not part of any normal peptide, so there would be nothing to pair the mutant peptide with.
+    length_changing_edits = [edit for edit in context_edits if len(edit.alt) != edit.end - edit.start]
+    if length_changing_edits:
+        chop_normal_sequence, _ = apply_window_edits(normal_sequence, length_changing_edits)
+    else:
+        chop_normal_sequence = normal_sequence
 
     base_info = PeptideSequenceInfo(normal_sequence, base_mutation_sequence, normal_sequence,
                                     index.mutation_peptide_position, consequence, None, None)
-    context_info = PeptideSequenceInfo(normal_sequence, mutation_sequence, normal_sequence,
-                                       index.mutation_peptide_position, consequence, relative_germline_positions,
+    context_info = PeptideSequenceInfo(chop_normal_sequence, mutation_sequence, normal_sequence,
+                                       mutation_position, consequence, relative_germline_positions,
                                        relative_context_sources)
     has_non_germline_context = False
     if relative_context_sources is not None:
@@ -2161,6 +2300,11 @@ def peptide_selection(normpeps, mutpeps, peptide_mutation_position, intermediate
         if 'U' in normpep or 'U' in mutpep:  # removing peptides with U - non normal AA
             intermediate_peptide_counters['peptide_removal_count'] += 1
             continue
+        if peptide_sequence_info.consequence == 'M' and (int(mutpos) < 1 or int(mutpos) > p_length):
+            # The peptide does not cover the primary mutation. A germline inframe insertion applied as context
+            # lengthens the long peptide, and the peptides beyond the primary are self peptides.
+            intermediate_peptide_counters['peptide_removal_count'] += 1
+            continue
         if mutpep in reference_peptides:  # Counting peptides matching a 100 % normal - Not removing
             intermediate_peptide_counters['mutation_normal_match_count'] += 1
         intermediate_peptide_counters['mutation_peptide_count'] += 1
@@ -2173,8 +2317,10 @@ def peptide_selection(normpeps, mutpeps, peptide_mutation_position, intermediate
         context_type_list = []
         context_id_list = []
         if peptide_sequence_info.consequence == 'M':
-            start_pos = p_length - int(mutpos) + 1
-            end_pos = len(peptide_sequence_info.mutation_sequence)-int(mutpos) + 1
+            # Window of the long peptide that this chopped peptide covers, in 1-based long-peptide
+            # coordinates. The primary sits at mutation_position, which a length-changing context can move.
+            start_pos = int(peptide_sequence_info.mutation_position) - int(mutpos) + 1
+            end_pos = start_pos + p_length - 1
         if peptide_sequence_info.relative_germline_positions is not None:
             if len(peptide_sequence_info.relative_germline_positions) > 0:
                 for germ_pos in peptide_sequence_info.relative_germline_positions:
