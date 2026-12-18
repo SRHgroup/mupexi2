@@ -1,0 +1,11 @@
+# Python dependencies for MuPeXI2, pinned to the versions verified working on Computerome
+# (module anaconda3/2025.06-1, Python 3.13.5) on 2026-12-18.
+#
+# This file is the single source of truth for both containers/Dockerfile and containers/mupexi2.def,
+# so the two recipes cannot drift apart. pyproject.toml keeps the loose lower bounds that an ordinary
+# `pip install mupexi2` needs; these are the exact versions a reproducible run should use.
+numpy==2.3.2
+pandas==2.3.2
+biopython==1.85
+psutil==7.0.0
+six==1.17.0

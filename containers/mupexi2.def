@@ -1,0 +1,39 @@
+Bootstrap: docker
+From: python:3.13.5-slim
+
+# Apptainer/Singularity definition for MuPeXI2. Build from the repository root:
+#
+#     apptainer build --fakeroot mupexi2.sif containers/mupexi2.def
+#
+# The image carries the Python runtime, the pinned dependencies and MuPeXI2 itself. It deliberately
+# does NOT carry netMHCpan, VEP, the VEP cache or the sequence references: see containers/README.md
+# for what has to be bind-mounted and why.
+
+%files
+    . /opt/mupexi2
+
+%post
+    set -eu
+    # No apt here on purpose: a cluster without real fakeroot cannot run apt-get during a build, and
+    # nothing MuPeXI2 needs comes from it. See containers/README.md if you use a tcsh netMHCpan.
+    pip install --no-cache-dir -r /opt/mupexi2/containers/requirements.txt
+    # --no-deps so pip cannot float the pins above while installing MuPeXI2 itself.
+    pip install --no-cache-dir --no-deps /opt/mupexi2
+    rm -rf /opt/mupexi2/.git
+
+%environment
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
+
+%runscript
+    exec mupexi2 "$@"
+
+%test
+    python3 -c "import mupexi2, pandas, numpy, Bio, psutil, six; print('mupexi2 imports fine')"
+    mupexi2 --help > /dev/null 2>&1 || true
+
+%labels
+    Name mupexi2
+    Description Mutant Peptide Extractor and Informer (research tool)
+    PythonVersion 3.13.5
+    VerifiedOn Computerome anaconda3/2025.06-1, 2026-12-18
