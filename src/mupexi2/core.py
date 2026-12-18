@@ -170,6 +170,7 @@ def main(args):
     if input_.fusion_file is not None or input_.splicing_file is not None:
 
         print_ifnot_webserver('\nMuPeX: Starting mutant peptide extraction for junction mutations', input_.webserver)
+        warn_on_loosened_fusion_confidence(input_.fusion_confidence, input_.webserver)
 
         fus_info = []
         fus_transcript_info = defaultdict(dict)
@@ -181,8 +182,9 @@ def main(args):
             input_info, input_transcript_info, input_counter = build_fusion_info(
                 fusion_file=path,
                 webserver=input_.webserver,
-                junction_filter=3,
-                spanning_filter=1,
+                confidence_tier=input_.fusion_confidence,
+                min_split_reads=input_.fusion_min_split_reads,
+                min_discordant_mates=input_.fusion_min_discordant_mates,
                 event_source=event_source
             )
             fus_info.extend(input_info)
@@ -237,7 +239,8 @@ def main(args):
                                             expression_file_type=input_.expression_type,
                                             transcript_info=fus_transcript_info,
                                             reference_peptides=None, proteome_reference=None, protein_positions=None,
-                                            version=version, mode='FUS')
+                                            version=version, mode='FUS',
+                                            extra_header_lines=fusion_header_lines(input_))
 
         if 'fasta_printout' not in locals(): fasta_printout = {}
 
@@ -1598,8 +1601,133 @@ def normalize_junction_reading_frame(reading_frame):
     return frame
 
 
-def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, junction_filter=3, spanning_filter=1,
-                      event_source='fusion'):
+# Arriba's confidence tiers, strongest first. A --fusion-confidence value is a floor, so 'medium' accepts
+# high and medium. Arriba validates roughly 2/3 of high, 1/3 of medium and 5-10% of low calls against a
+# genomic rearrangement, and the score already folds in read counts, split/discordant balance, anchor length,
+# breakpoint distance and event type -- which raw read counts do not.
+FUSION_CONFIDENCE_TIERS = ('high', 'medium', 'low')
+
+
+def fusion_header_lines(input_):
+    """Provenance for the fusion output header.
+
+    The default acceptance criterion delegates to Arriba's confidence heuristic, so a change to that
+    heuristic in a future Arriba release would silently change MuPeXI2's default behaviour. Arriba does not
+    write its version into fusions.tsv, so it has to be supplied with --arriba-version; the criteria
+    themselves are recorded automatically.
+    """
+    criteria = ['confidence>={}'.format(input_.fusion_confidence)]
+    if input_.fusion_min_split_reads > 0:
+        criteria.append('split_reads>={}'.format(input_.fusion_min_split_reads))
+    if input_.fusion_min_discordant_mates > 0:
+        criteria.append('discordant_mates>={}'.format(input_.fusion_min_discordant_mates))
+    return [('ARRIBA', input_.arriba_version), ('FUSION_FILTER', format_fusion_criteria(criteria))]
+
+
+def warn_on_loosened_fusion_confidence(confidence_tier, webserver):
+    """Name Arriba's own validation rates whenever the default 'high' floor is relaxed."""
+    if confidence_tier == 'medium':
+        print_ifnot_webserver(
+            '\tWARNING: --fusion-confidence medium accepts fusion calls that Arriba validates against\n'
+            '\t         genomic rearrangements only ~1/3 of the time (high: ~2/3). Expect a higher\n'
+            '\t         false-positive rate among fusion-derived peptides.', webserver)
+    elif confidence_tier == 'low':
+        print_ifnot_webserver(
+            '\tWARNING: --fusion-confidence low accepts calls validated 5-10% of the time. Not\n'
+            '\t         recommended outside exploratory analysis.', webserver)
+
+
+def optional_field(row, column, default='-'):
+    """A column's value for one row, or `default` where the column is absent or empty."""
+    if column not in row.index:
+        return default
+    value = row[column]
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return default
+    text = str(value).strip()
+    return text if text else default
+
+
+def format_fusion_criteria(criteria):
+    """Render the acceptance criteria for a log line or the output header.
+
+    The first criterion is the confidence tier and the rest are read thresholds, which are ORed with each
+    other because Arriba accepts split-read-only evidence.
+    """
+    if not criteria:
+        return 'none'
+    if len(criteria) == 1:
+        return criteria[0]
+    return '{} AND ({})'.format(criteria[0], ' OR '.join(criteria[1:]))
+
+
+def normalize_fusion_confidence(value):
+    """Arriba's confidence as one of FUSION_CONFIDENCE_TIERS, or 'low' for anything unrecognised.
+
+    An unreadable tier is treated as the weakest one so that it is only ever accepted by a user who explicitly
+    asked for low confidence; it is never silently promoted into a stricter tier.
+    """
+    text = '' if value is None else str(value).strip().lower()
+    return text if text in FUSION_CONFIDENCE_TIERS else 'low'
+
+
+def accepted_confidence_tiers(minimum_tier):
+    """The tiers a --fusion-confidence floor accepts, cumulatively."""
+    return set(FUSION_CONFIDENCE_TIERS[:FUSION_CONFIDENCE_TIERS.index(minimum_tier) + 1])
+
+
+def filter_fusion_calls(fus_df, confidence_tier, min_split_reads, min_discordant_mates, event_source,
+                        webserver):
+    """Apply the junction acceptance criteria and return (kept rows, human-readable description).
+
+    The caller's own confidence tier is the only criterion applied by default, for both fusion and splicing
+    input. MuPeXI2 adds no read floor of its own: Arriba's min_support and discordant_mates filters already
+    bind upstream, and read counts are a proxy for expression rather than for truth. The read thresholds
+    exist so a user can tighten, and the ones actually set are combined with OR, not AND -- Arriba treats
+    split-read-only evidence as acceptable and discordant-only evidence as suspect, so requiring both would
+    reject calls the caller considers valid.
+    """
+    applied = []
+    if confidence_tier is not None:
+        if 'confidence' in fus_df.columns:
+            tiers = fus_df['confidence'].map(normalize_fusion_confidence)
+            unreadable = sorted({str(raw).strip() for raw in fus_df['confidence']
+                                 if normalize_fusion_confidence(raw) == 'low'
+                                 and str(raw).strip().lower() != 'low'})
+            if unreadable:
+                print_ifnot_webserver(
+                    '\tWARNING: unrecognised {} confidence value(s) {}; treated as low confidence'.format(
+                        event_source, ', '.join(repr(value) for value in unreadable[:5])),
+                    webserver)
+            fus_df = fus_df[tiers.isin(accepted_confidence_tiers(confidence_tier))]
+            applied.append('confidence>={}'.format(confidence_tier))
+        else:
+            print_ifnot_webserver(
+                '\tWARNING: {} input has no "confidence" column, so --fusion-confidence cannot be applied. '
+                'Only the read thresholds you set are used; by default that is no filtering at all.'.format(
+                    event_source),
+                webserver)
+
+    # Only thresholds that are actually set take part; a threshold of 0 is "no floor", and ORing it in would
+    # make every other threshold unreachable.
+    read_masks = []
+    if min_split_reads > 0:
+        read_masks.append(fus_df['split_reads'] >= min_split_reads)
+        applied.append('split_reads>={}'.format(min_split_reads))
+    if min_discordant_mates > 0:
+        read_masks.append(fus_df['discordant_mates'] >= min_discordant_mates)
+        applied.append('discordant_mates>={}'.format(min_discordant_mates))
+    if read_masks:
+        combined = read_masks[0]
+        for mask in read_masks[1:]:
+            combined = combined | mask
+        fus_df = fus_df[combined]
+
+    return fus_df, format_fusion_criteria(applied)
+
+
+def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, confidence_tier='high',
+                      min_split_reads=0, min_discordant_mates=0, event_source='fusion'):
     fus_df = read_dataset(fusion_file, index_col=None)
     if discarded_fusion_file is not None:
         if os.path.exists(discarded_fusion_file):
@@ -1626,7 +1754,12 @@ def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, juncti
     fus_df['split_reads'] = fus_df['split_reads1'] + fus_df['split_reads2']
     fus_df['reading_frame'] = fus_df['reading_frame'].map(normalize_junction_reading_frame)
 
-    fus_df = fus_df[(fus_df['discordant_mates'] > spanning_filter) & (fus_df['split_reads'] > junction_filter)]
+    calls_before_filter = len(fus_df)
+    fus_df, filter_description = filter_fusion_calls(
+        fus_df, confidence_tier=confidence_tier, min_split_reads=min_split_reads,
+        min_discordant_mates=min_discordant_mates, event_source=event_source, webserver=webserver)
+    print_ifnot_webserver('\t\t{} calls: {} of {} coding calls accepted [{}]'.format(
+        event_source, len(fus_df), calls_before_filter, filter_description), webserver)
 
     fus_info = []  # empty list
     accepted_reading_frames = []
@@ -1635,7 +1768,7 @@ def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, juncti
                              ['fusion_id', 'gene_id1', 'gene_id2', 'trans_id1', 'trans_id2',
                               'junction_coverage', 'spanning_coverage', 'reading_frame',
                               'sites', 'breakpoints', 'protein_sequence', 'left_breakpoint_distance', 'symbols',
-                              'normal_peptide', 'mismatches', 'event_source'])
+                              'normal_peptide', 'mismatches', 'event_source', 'confidence', 'fusion_type'])
 
     fus_transcript_info = defaultdict(dict)
     protein_positions = defaultdict(lambda: defaultdict(dict))
@@ -1659,8 +1792,12 @@ def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, juncti
         geneID2 = row['gene_id2']
         transID1 = row['transcript_id1']
         transID2 = row['transcript_id2']
-        junction_coverage = row['discordant_mates']
-        spanning_coverage = row['split_reads']
+        # Junction reads are the split reads crossing the breakpoint; spanning reads are the discordant mates
+        # spanning it. These two were assigned the other way round, so both output columns were mislabelled.
+        junction_coverage = row['split_reads']
+        spanning_coverage = row['discordant_mates']
+        confidence = normalize_fusion_confidence(row['confidence']) if 'confidence' in fus_df.columns else '-'
+        fusion_type = optional_field(row, 'type')
         sites = '{}|{}'.format(row['site1'], row['site2'])
         breakpoints = '{}|{}'.format(row['breakpoint1'], row['breakpoint2'])
         normal_peptide = None
@@ -1675,7 +1812,7 @@ def build_fusion_info(fusion_file, webserver, discarded_fusion_file=None, juncti
         fus_info.append(Fusion_Info(fusion_id, geneID1, geneID2, transID1, transID2,
                                     junction_coverage, spanning_coverage, reading_frame,
                                     sites, breakpoints, protein_sequence, left_breakpoint_distance, symbols,
-                                    normal_peptide, mismatches, event_source))
+                                    normal_peptide, mismatches, event_source, confidence, fusion_type))
         accepted_reading_frames.append(reading_frame)
 
         fus_transcript_info[fusion_id].setdefault('{}|{}'.format(geneID1, geneID2), []).append([transID1, transID2])
@@ -1926,6 +2063,28 @@ def unlist_dict_of_dicts(dicti):
     return dicti
 
 
+def fusion_call_rank(fusion_info_tuple):
+    """Sort key for choosing between fusion calls that produce the same peptide: smaller is better."""
+    confidence = getattr(fusion_info_tuple, 'confidence', '-')
+    tier = FUSION_CONFIDENCE_TIERS.index(confidence) if confidence in FUSION_CONFIDENCE_TIERS else len(
+        FUSION_CONFIDENCE_TIERS)
+
+    def as_int(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    return (tier,
+            -as_int(fusion_info_tuple.junction_coverage),
+            -as_int(fusion_info_tuple.spanning_coverage),
+            str(fusion_info_tuple.fusion_id))
+
+
+def fusion_call_outranks(candidate, incumbent):
+    return fusion_call_rank(candidate) < fusion_call_rank(incumbent)
+
+
 def fusion_peptide_extraction(peptide_lengths, fus_info, fasta_file_name, reference_peptide_file_names,
                               tmp_dir, keep_tmp, file_prefix, webserver, num_mismatches,
                               peptide_match, print_mismatch, outdir):
@@ -1949,7 +2108,13 @@ def fusion_peptide_extraction(peptide_lengths, fus_info, fasta_file_name, refere
 
                 fusion_info_i = fusion_info_i._replace(left_breakpoint_distance=left_breakpoint_dis)
 
-                peptide_info[pep] = {pep: fusion_info_i}
+                # Distinct fusion calls can yield the same peptide -- most often two different gene pairs at
+                # one breakpoint, which no caller-side filter would collapse. The output must carry each
+                # peptide once, so keep the best-supported call rather than whichever happened to be read
+                # last, and break remaining ties on the id so a rerun reports the same one.
+                existing = peptide_info.get(pep, {}).get(pep)
+                if existing is None or fusion_call_outranks(fusion_info_i, existing):
+                    peptide_info[pep] = {pep: fusion_info_i}
 
                 fasta_printout[
                     f'>DTU_FUSION_{fusion_info_i.fusion_id}_length={p_length}_LBD={left_breakpoint_dis}'] = pep
@@ -2766,6 +2931,9 @@ def extract_fusion_info(fusion_info_tuple, cancer_genes, printed_ids):
             'Mutation_Origin': mutation_origin,
             'sites': sites, 'left_breakpoint_distance': left_breakpoint_distance,
             'junction_coverage': junction_coverage, 'spanning_coverage': spanning_coverage,
+            'confidence': getattr(fusion_info_tuple, 'confidence', '-'),
+            'reading_frame': reading_frame,
+            'type': getattr(fusion_info_tuple, 'fusion_type', '-'),
             'breakpoints': breakpoints, 'protein_sequence': protein_sequence, 'Cancer_Driver_Gene': cancer_gene,
             'Mismatches': Mismatches, 'Norm_peptide': normal_peptide,
             'Gene_Symbol': Gene_Symbol, 'Gene_Symbol2': Gene_Symbol2}  # gotta add mismatches here too
@@ -2775,7 +2943,7 @@ def write_output_file(peptide_info, expression, net_mhc_BA, net_mhc_EL,
                       unique_alleles, cancer_genes, tmp_dir,
                       webserver, print_mismatch, snv_qc, expression_file_type, transcript_info,
                       reference_peptides, proteome_reference, protein_positions,
-                      version, mode='SNV'):
+                      version, mode='SNV', extra_header_lines=None):
     print_ifnot_webserver(f'\tWriting output file for {mode}-derived peptides', webserver)
     printed_ids = set()
     rows = []
@@ -2800,7 +2968,8 @@ def write_output_file(peptide_info, expression, net_mhc_BA, net_mhc_EL,
 
     fusion_cols = ['fusion_id', 'Chr2', 'breakpoints',
                    'Gene_ID2', 'Transcript_ID2', 'Gene_Symbol2',
-                   'junction_coverage', 'spanning_coverage', 'left_breakpoint_distance', 'sites']
+                   'junction_coverage', 'spanning_coverage', 'confidence', 'reading_frame', 'type',
+                   'left_breakpoint_distance', 'sites']
 
     # Create data frame
     if net_mhc_BA is None:
@@ -2971,10 +3140,17 @@ def write_output_file(peptide_info, expression, net_mhc_BA, net_mhc_EL,
 
     # Print header to output file
     header_file = NamedTemporaryFile(delete=False, dir=tmp_dir)
-    header = "# Mode:\t{mode}\t\n# VERSION:\tMuPeXI {version}\n# CALL:\t\t{call}\n# DATE:\t\t{day} " \
+    # Any caller-supplied provenance (e.g. the fusion caller version and the acceptance criteria) goes
+    # directly under VERSION, so a reader can tell which upstream heuristic produced these calls.
+    # Braces are doubled because the assembled header goes through .format() below and these values come
+    # from the command line.
+    version_line = "# VERSION:\tMuPeXI {version}\n".format(version=version)
+    for label, value in (extra_header_lines or []):
+        version_line += "# {label}:\t{value}\n".format(
+            label=label, value=str(value).replace('{', '{{').replace('}', '}}'))
+    header = "# Mode:\t{mode}\t\n" + version_line + "# CALL:\t\t{call}\n# DATE:\t\t{day} " \
              "{date} of {month} {year}\n# TIME:\t\t{print_time}\n# PWD:\t\t{pwd}\n"
     header_file.write(str.encode(header.format(mode=mode,
-                                               version=version,
                                                call=' '.join(map(str, sys.argv)),
                                                day=datetime.now().strftime("%A"),
                                                month=datetime.now().strftime("%B"),
@@ -3312,7 +3488,11 @@ def write_run_report(input_, version, start_time, end_time, phasing_stats=None, 
             'context_rna_min_vaf': input_.context_rna_min_vaf,
             'context_somatic_min_depth': input_.context_somatic_min_depth,
             'context_somatic_min_alt_count': input_.context_somatic_min_alt_count,
-            'context_somatic_min_vaf': input_.context_somatic_min_vaf
+            'context_somatic_min_vaf': input_.context_somatic_min_vaf,
+            'fusion_confidence': input_.fusion_confidence,
+            'fusion_min_split_reads': input_.fusion_min_split_reads,
+            'fusion_min_discordant_mates': input_.fusion_min_discordant_mates,
+            'arriba_version': input_.arriba_version
         },
         'phasing_stats': phasing_stats if phasing_stats is not None else {},
         'vep_counters': vep_payload,
@@ -3413,6 +3593,17 @@ def usage():
           --rnaedit-known-key <key>     INFO field for known RNA edits               [default: KNOWN_RNAEDIT_DB]
           --phasing-mode <mode>         auto|strict                                   [default: auto]
 
+        Fusion / junction options (apply to both --fusion-file and --splicing):
+          --fusion-confidence <tier>    Min caller confidence: high|medium|low        [default: high]
+                                        Cumulative; medium accepts high+medium. Warns when loosened.
+                                        The only acceptance criterion applied by default.
+          --fusion-min-split-reads <n>  Extra split-read floor (0 = none)             [default: 0]
+          --fusion-min-discordant-mates <n> Extra discordant-mate floor (0 = none)    [default: 0]
+                                        Optional; MuPeXI2 applies no read floor of its own by default.
+                                        Thresholds you set are combined with OR, not AND, so split-read-only
+                                        calls that the caller considers valid are not rejected.
+          --arriba-version <str>        Arriba version, recorded in the output header [default: not specified]
+
         Context/superpeptide options:
           --superpeptides <bool>        Allow phased nearby S/R context variants     [default: false]
           --parallel-k <bool>           Run k=length jobs in parallel                [default: false]
@@ -3471,7 +3662,9 @@ def read_options(argv):
                                        'superpeptides=', 'parallel-k=', 'parallel_k=',
                                        'context-rna-min-depth=', 'context-rna-min-alt-count=',
                                        'context-rna-min-vaf=', 'context-somatic-min-depth=',
-                                       'context-somatic-min-alt-count=', 'context-somatic-min-vaf='])
+                                       'context-somatic-min-alt-count=', 'context-somatic-min-vaf=',
+                                       'fusion-confidence=', 'fusion-min-split-reads=',
+                                       'fusion-min-discordant-mates=', 'arriba-version='])
         if not optlist:
             print('No options supplied')
             usage()
@@ -3590,6 +3783,15 @@ def read_options(argv):
     context_somatic_min_vaf = parse_nonnegative_float(opts.get('--context-somatic-min-vaf', '0'),
                                                       '--context-somatic-min-vaf')
 
+    fusion_confidence = opts.get('--fusion-confidence', 'high').strip().lower()
+    if fusion_confidence not in FUSION_CONFIDENCE_TIERS:
+        sys.exit('ERROR: --fusion-confidence must be one of: {}'.format(', '.join(FUSION_CONFIDENCE_TIERS)))
+    fusion_min_split_reads = parse_nonnegative_int(opts.get('--fusion-min-split-reads', '0'),
+                                                   '--fusion-min-split-reads')
+    fusion_min_discordant_mates = parse_nonnegative_int(opts.get('--fusion-min-discordant-mates', '0'),
+                                                        '--fusion-min-discordant-mates')
+    arriba_version = opts.get('--arriba-version', '').strip() or 'not specified'
+
     inputinfo = RunConfig(
         vcf_file=vcf_file,
         fusion_file=fusion_file,
@@ -3628,7 +3830,11 @@ def read_options(argv):
         context_rna_min_vaf=context_rna_min_vaf,
         context_somatic_min_depth=context_somatic_min_depth,
         context_somatic_min_alt_count=context_somatic_min_alt_count,
-        context_somatic_min_vaf=context_somatic_min_vaf
+        context_somatic_min_vaf=context_somatic_min_vaf,
+        fusion_confidence=fusion_confidence,
+        fusion_min_split_reads=fusion_min_split_reads,
+        fusion_min_discordant_mates=fusion_min_discordant_mates,
+        arriba_version=arriba_version
     )
 
     return inputinfo

@@ -41,6 +41,10 @@ class RunConfig:
     context_somatic_min_depth: int
     context_somatic_min_alt_count: int
     context_somatic_min_vaf: float
+    fusion_confidence: str = 'high'
+    fusion_min_split_reads: int = 0
+    fusion_min_discordant_mates: int = 0
+    arriba_version: str = 'not specified'
 
 
 @dataclass(frozen=True)

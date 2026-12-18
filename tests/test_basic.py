@@ -193,7 +193,10 @@ def test_build_fusion_info_accepts_splicing_arriba_like_rows(tmp_path):
         "breakpoint1\tbreakpoint2\tpeptide_sequence\tconfidence\tsample\tsource\n"
         "ACAP3\tACAP3\tENSG00000131584\tENSG00000131584\tENST00000353662\tENST00000353662\t"
         "10\t10\t0\tinframe\texon:E12:1297822-1297933\texon:E11:1298013-1298113\t"
-        "chr1:1297933\tchr1:1298030\tMVEAGK|ELHAAG\tmedium\tPat101_RNA_TUMOUR\tNEOSPLICING\n"
+        # --fusion-confidence applies to splicing input on the same terms as to fusions, and defaults to
+        # high; the tier itself is covered in test_fusion_filter.py, so this row is high to keep this test
+        # about parsing Arriba-like splicing rows.
+        "chr1:1297933\tchr1:1298030\tMVEAGK|ELHAAG\thigh\tPat101_RNA_TUMOUR\tNEOSPLICING\n"
     )
     info, transcript_info, counters = build_fusion_info(
         fusion_file=str(splicing_tsv),
