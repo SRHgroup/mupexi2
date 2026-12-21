@@ -786,13 +786,14 @@ def liftover_hg19(liftover, webserver, vcf_file, keep_tmp, outdir, file_prefix, 
                                'REJECT={}'.format(rejected_records_file.name),
                                'REFERENCE_SEQUENCE={}'.format(fasta_file)],
                               stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE)
+                              stderr=subprocess.PIPE,
+                              text=True)  # so the message below is readable rather than a bytes repr
         output, error = p1.communicate()
         vcf_liftover_file.close()
 
-        # Test if VEP file is empty
-        if os.stat(vcf_liftover_file.name).st_size <= 23000:
-            sys.exit('ERROR: Liftover non fuctioning \nLiftOver {}'.format(error))
+        # Picard writes the lifted VCF to O=, so a tiny file means it produced little but a header.
+        if p1.returncode != 0 or os.stat(vcf_liftover_file.name).st_size <= 23000:
+            sys.exit('ERROR: Liftover not functioning\nLiftOver {}'.format((error or '').strip()))
 
         keep_temp_file(keep_tmp, 'vcf', vcf_liftover_file.name, file_prefix, outdir, None, 'vcf_liftover')
         keep_temp_file(keep_tmp, 'vcf', rejected_records_file.name, file_prefix, outdir, None,
@@ -1053,18 +1054,29 @@ def run_vep(vcf_sorted_file, webserver, tmp_dir, vep_path, vep_dir, keep_tmp, fi
         '--symbol',  # print gene symbol in output
         '-o', vep_file.name]
 
+    # text=True so stderr arrives as str: VEP writes its annotation to -o, so these pipes carry only
+    # diagnostics. Comparing a str against undecoded bytes below used to raise TypeError, which made the
+    # assembly hint unreachable and buried the real VEP message under a traceback.
     p1 = subprocess.Popen(popen_args,
                           stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE)
+                          stderr=subprocess.PIPE,
+                          text=True)
     output, error = p1.communicate()
     vep_file.close()
 
-    # Test if VEP file is empty
-    if os.stat(vep_file.name).st_size == 0:
-        print(('\nERROR:\tVEP output file empty\nVEP:\t{}'.format(error)))
-        if "use an undefined value as a symbol reference at" in error:
-            print("NOTE:\tCheck the VCF file have been generated with The GRCh38 assembly - or use the liftover option")
-        sys.exit()
+    # An empty output file alone does not catch everything: VEP can fail after writing something, so the
+    # exit status is checked too.
+    if p1.returncode != 0 or os.stat(vep_file.name).st_size == 0:
+        error = (error or '').strip()
+        message = ['\nERROR:\tVEP {}'.format('exited with status {}'.format(p1.returncode)
+                                             if p1.returncode != 0 else 'output file empty'),
+                   'VEP:\t{}'.format(error)]
+        if 'use an undefined value as a symbol reference at' in error:
+            message.append('NOTE:\tCheck the VCF file have been generated with the GRCh38 assembly '
+                           '- or use the liftover option')
+        # Exits 1 because the argument is a non-empty string. A bare sys.exit() reports a failed VEP run
+        # as success, which turns a dead cohort job into a silently incomplete one under SLURM.
+        sys.exit('\n'.join(message))
 
     return vep_file
 
