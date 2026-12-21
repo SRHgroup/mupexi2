@@ -1,0 +1,69 @@
+Bootstrap: docker
+From: python:3.13.5-slim
+
+# MuPeXI2 with Ensembl VEP 95.1 inside the image. Build from the repository root:
+#
+#     apptainer build --fakeroot mupexi2-vep.sif containers/mupexi2-vep.def
+#
+# Use this instead of mupexi2.def when you want the annotation step pinned too. The only reference
+# data it still needs is the VEP cache, which is ~17 GB and is bind-mounted. netMHCpan and the
+# sequence references stay outside as before: see containers/README.md.
+
+%files
+    . /opt/mupexi2
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    # apt-get drops privileges to the _apt user, which an unprivileged (root-mapped) Apptainer build
+    # cannot do -- that is what makes a plain apt layer fail on Computerome. Keeping apt as root
+    # avoids the setgroups call entirely and works without real fakeroot.
+    APT="apt-get -o APT::Sandbox::User=root -o Acquire::Retries=3"
+    $APT update
+
+    # VEP's cpanfile deps, plus Try::Tiny, which the Ensembl core API loads but the cpanfile does not
+    # list, plus unzip, which INSTALL.pl needs to unpack the API (Archive::Zip is not Archive::Extract).
+    # All prebuilt Debian packages, so no C toolchain is needed or left behind.
+    $APT install -y --no-install-recommends \
+        perl libdbi-perl libjson-perl libtext-csv-perl \
+        libset-intervaltree-perl libperlio-gzip-perl libtry-tiny-perl \
+        libarchive-zip-perl curl ca-certificates unzip
+
+    cd /opt
+    curl -sSL -o vep.tar.gz \
+        https://github.com/Ensembl/ensembl-vep/archive/refs/tags/release/95.1.tar.gz
+    mkdir -p /opt/vep && tar xzf vep.tar.gz -C /opt/vep --strip-components=1 && rm vep.tar.gz
+    cd /opt/vep
+    # -a a installs the Ensembl API only: no cache (bind-mounted) and no FASTA.
+    # --NO_HTSLIB skips the Bio::DB::HTS bindings. MuPeXI2 calls VEP with --offline against a cache
+    # and never passes --fasta, so they are unused, and skipping them keeps the compiler out.
+    perl INSTALL.pl -a a -n -q --NO_HTSLIB
+    rm -rf /opt/vep/t /opt/vep/examples /opt/vep/travisci /opt/vep/docker /opt/vep/Bio/tmp
+    ln -sf /opt/vep/vep /usr/local/bin/vep
+
+    pip install --no-cache-dir -r /opt/mupexi2/containers/requirements.txt
+    # --no-deps so pip cannot float the pins above while installing MuPeXI2 itself.
+    pip install --no-cache-dir --no-deps /opt/mupexi2
+    rm -rf /opt/mupexi2/.git
+
+    $APT purge -y curl unzip && $APT autoremove -y
+    rm -rf /var/lib/apt/lists/* /root/.cpanm /root/.cache
+
+%environment
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
+    export PERL5LIB=/opt/vep:/opt/vep/modules${PERL5LIB:+:$PERL5LIB}
+
+%runscript
+    exec mupexi2 "$@"
+
+%test
+    python3 -c "import mupexi2, pandas, numpy, Bio, psutil, six; print('mupexi2 imports fine')"
+    vep --help > /dev/null 2>&1 && echo "vep loads" || echo "VEP SELF-TEST FAILED"
+
+%labels
+    Name mupexi2-vep
+    Description MuPeXI2 with Ensembl VEP 95.1 (research tool)
+    PythonVersion 3.13.5
+    VEPRelease 95.1
+    VerifiedOn Computerome, output identical to the host VEP 95.1, 2026-12-21

@@ -7,9 +7,9 @@
 # cache and the sequence references are mounted at run time (see containers/README.md).
 FROM python:3.13.5-slim
 
-# Deliberately no apt layer, so this image and mupexi2.def install exactly the same things and the
-# Apptainer recipe stays buildable on a cluster without real fakeroot. See containers/README.md if
-# you use a tcsh netMHCpan.
+# No apt layer, so this image and mupexi2.def install exactly the same things. For an image that
+# also carries VEP, see containers/Dockerfile.vep. See containers/README.md if you use a tcsh
+# netMHCpan.
 COPY containers/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 

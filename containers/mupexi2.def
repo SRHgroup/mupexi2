@@ -14,8 +14,9 @@ From: python:3.13.5-slim
 
 %post
     set -eu
-    # No apt here on purpose: a cluster without real fakeroot cannot run apt-get during a build, and
-    # nothing MuPeXI2 needs comes from it. See containers/README.md if you use a tcsh netMHCpan.
+    # No apt here because nothing MuPeXI2's Python side needs comes from it. An apt layer *is*
+    # possible without real fakeroot (see containers/README.md, and mupexi2-vep.def, which uses one);
+    # it is simply not needed for this image.
     pip install --no-cache-dir -r /opt/mupexi2/containers/requirements.txt
     # --no-deps so pip cannot float the pins above while installing MuPeXI2 itself.
     pip install --no-cache-dir --no-deps /opt/mupexi2

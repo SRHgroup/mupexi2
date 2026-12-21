@@ -1,0 +1,49 @@
+# Docker image for MuPeXI2 with Ensembl VEP 95.1 inside it. Build from the repository root:
+#
+#     docker build -f containers/Dockerfile.vep -t mupexi2-vep:0.1.0 .
+#
+# Kept in step with containers/mupexi2-vep.def: same package list, same VEP release, same pins from
+# the shared containers/requirements.txt. The only reference data still mounted at run time is the
+# VEP cache (~17 GB), plus netMHCpan and the sequence references (see containers/README.md).
+FROM python:3.13.5-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# VEP's cpanfile deps, plus Try::Tiny, which the Ensembl core API loads but the cpanfile does not
+# list, plus unzip, which INSTALL.pl needs to unpack the API (Archive::Zip is not Archive::Extract).
+# All prebuilt Debian packages, so no C toolchain is needed or left behind.
+# Docker builds as real root, so the APT::Sandbox::User=root that mupexi2-vep.def needs is not
+# required here; the installed set is otherwise identical.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        perl libdbi-perl libjson-perl libtext-csv-perl \
+        libset-intervaltree-perl libperlio-gzip-perl libtry-tiny-perl \
+        libarchive-zip-perl curl ca-certificates unzip \
+    && curl -sSL -o /tmp/vep.tar.gz \
+        https://github.com/Ensembl/ensembl-vep/archive/refs/tags/release/95.1.tar.gz \
+    && mkdir -p /opt/vep \
+    && tar xzf /tmp/vep.tar.gz -C /opt/vep --strip-components=1 \
+    && rm /tmp/vep.tar.gz \
+    # -a a installs the Ensembl API only: no cache and no FASTA. --NO_HTSLIB skips the Bio::DB::HTS
+    # bindings, which are unused because MuPeXI2 runs VEP --offline against a cache without --fasta.
+    && cd /opt/vep && perl INSTALL.pl -a a -n -q --NO_HTSLIB \
+    && rm -rf /opt/vep/t /opt/vep/examples /opt/vep/travisci /opt/vep/docker /opt/vep/Bio/tmp \
+    && ln -sf /opt/vep/vep /usr/local/bin/vep \
+    && apt-get purge -y curl unzip && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/* /root/.cpanm
+
+COPY containers/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+
+COPY . /opt/mupexi2
+# --no-deps so pip cannot float the pins above while installing MuPeXI2 itself.
+RUN pip install --no-cache-dir --no-deps /opt/mupexi2 && rm -rf /opt/mupexi2/.git
+
+ENV LC_ALL=C.UTF-8 LANG=C.UTF-8 \
+    PERL5LIB=/opt/vep:/opt/vep/modules
+
+# No ENTRYPOINT on purpose: Nextflow and nf-core run their own command in the container.
+CMD ["mupexi2", "--help"]
+
+LABEL org.opencontainers.image.title="mupexi2-vep" \
+      org.opencontainers.image.description="MuPeXI2 with Ensembl VEP 95.1 (research tool)" \
+      org.opencontainers.image.source="https://github.com/SRHgroup/mupexi2"
